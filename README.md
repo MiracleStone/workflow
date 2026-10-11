@@ -6,16 +6,23 @@ register their own capabilities, model adapters, storage and execution policy.
 
 ## Install and build
 
-```sh
-npm install @nomi-ai/workflow
-```
+This library currently uses source-first distribution from the private
+[miracleStone/workflow repository](https://github.com/miracleStone/workflow).
+GitHub repository access is required to clone it or initialize its submodule.
+The npm package identity remains `@nomi-ai/workflow`.
 
 For source development in this independent repository:
 
 ```sh
+git clone https://github.com/miracleStone/workflow.git
+cd workflow
 npm ci
 npm run validate
 ```
+
+After a future registry publication, consumers will also be able to install it
+using `npm install @nomi-ai/workflow`. Registry installation is not the current
+distribution method.
 
 Node.js 22 or later is recommended for development and the examples. The root
 entry is platform neutral. Node filesystem storage is an explicit opt-in.
@@ -92,7 +99,18 @@ A consuming project's root can combine independent checkouts with npm workspaces
 }
 ```
 
-Initialize the submodule, install at the consuming root and build this workspace:
+For first-time setup, add the private source repository from the consuming
+project root, configure the workspaces and dependency above, then generate the
+consumer lockfile and build:
+
+```sh
+git submodule add https://github.com/miracleStone/workflow.git vendor/nomi-ai/workflow
+npm install
+npm run build --workspace=@nomi-ai/workflow
+```
+
+For an existing consumer checkout, initialize the pinned submodule and install
+using its committed lockfile:
 
 ```sh
 git submodule update --init --recursive

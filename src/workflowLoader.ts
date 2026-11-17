@@ -15,7 +15,7 @@ import { parse as parseYaml } from 'yaml';
 
 import {
   ICON_HINTS,
-  NODE_TYPES,
+  isWorkflowNodeType,
   TRIGGER_RULES,
 } from './workflowSchema';
 import type {
@@ -72,6 +72,8 @@ interface YamlWorkflow {
 export interface LoadWorkflowOptions<Context extends WorkflowContext, TEvent> {
   /** Deterministic code-op handlers, keyed by `function` name. */
   codeOps: Record<string, NodeHandler<Context, TEvent>>;
+  /** Explicit handlers for agent and namespaced custom node categories. */
+  nodeRunners?: Record<string, NodeHandler<Context, TEvent>>;
   /** Bound to every `type: llm` node; reads `node.spec` / `node.toolSet` / `node.produces`. */
   llmRunner?: NodeHandler<Context, TEvent>;
   /** Bound to every `type: sub-workflow` node (defaults to a forward no-op). */
@@ -88,7 +90,7 @@ function isIconHint(s: unknown): s is IconHint {
 }
 
 function isNodeType(s: unknown): s is NodeType {
-  return typeof s === 'string' && (NODE_TYPES as readonly string[]).includes(s);
+  return isWorkflowNodeType(s);
 }
 
 function isTriggerRule(s: unknown): s is TriggerRule {
@@ -163,7 +165,7 @@ export function loadWorkflow<Context extends WorkflowContext, TEvent>(
   const nodes: WorkflowNode<Context, TEvent>[] = data.nodes.map((yn, idx) => {
     const where = `nodes[${idx}] (${yn.name ?? 'unnamed'})`;
     if (yn.type === 'remote-cli') throw new Error(`${where}: remote-cli nodes require compileWorkflowPlan / executeWorkflowPlan`);
-    if (['inputs', 'when', 'timeout_ms', 'runner'].some((key) => Object.hasOwn(yn, key))) {
+    if (['inputs', 'when', 'timeout_ms', 'runner', 'repeat', 'config'].some((key) => Object.hasOwn(yn, key))) {
       throw new Error(`${where}: portable node bindings and execution options require compileWorkflowPlan / executeWorkflowPlan`);
     }
 
@@ -200,6 +202,7 @@ export function loadWorkflow<Context extends WorkflowContext, TEvent>(
     let spec: WorkflowPromptSpec | undefined;
 
     switch (yn.type) {
+      case 'agent':
       case 'llm': {
         if (!yn.prompt || !isTemplate(yn.prompt.template)) {
           throw new Error(`${where}: 'type: llm' requires a non-empty prompt.template`);
@@ -207,7 +210,8 @@ export function loadWorkflow<Context extends WorkflowContext, TEvent>(
         if (yn.tools === undefined) {
           throw new Error(`${where}: 'type: llm' requires 'tools'`);
         }
-        if (!opts.llmRunner) {
+        const agentRunner = yn.type === 'agent' ? opts.nodeRunners?.agent ?? opts.llmRunner : opts.llmRunner;
+        if (!agentRunner) {
           throw new Error(`${where}: 'type: llm' node but no llmRunner provided to loadWorkflow`);
         }
         spec = {
@@ -216,7 +220,7 @@ export function loadWorkflow<Context extends WorkflowContext, TEvent>(
           checks: yn.prompt.checks,
           produces: yn.produces,
         };
-        handler = opts.llmRunner;
+        handler = agentRunner;
         break;
       }
       case 'code': {
@@ -239,6 +243,11 @@ export function loadWorkflow<Context extends WorkflowContext, TEvent>(
         // Until splicing (Phase D) is wired, a sub-workflow node forwards context unchanged.
         handler = opts.subworkflowRunner ?? (async () => ({}) as Partial<Context>);
         break;
+      }
+      default: {
+        const registered = opts.nodeRunners?.[yn.type];
+        if (!registered) throw new Error(`${where}: node type ${yn.type} has no registered runner`);
+        handler = registered;
       }
     }
 

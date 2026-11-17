@@ -15,6 +15,8 @@ export interface ExecuteWorkflowPlanOptions {
   runId: string;
   input: JsonObject;
   signal?: AbortSignal;
+  /** Trusted execution policy; source and approval remain bound to the original plan. */
+  ignoreExecutionTimeouts?: true;
   /** Shared across the entire nested tree; only leaf capabilities consume slots. */
   maxConcurrency?: number;
   /** Named local resources default to one slot when not explicitly configured. */
@@ -107,7 +109,7 @@ function validateStoredRun(value: JsonValue, runId: string, plan: WorkflowPlan, 
   if (canonicalJson(json(run.plan)) !== canonicalJson(json(plan))) throw new Error('Cannot resume with a different workflow plan');
   if (canonicalJson(run.input) !== canonicalJson(input)) throw new Error('Cannot resume with different workflow input');
   for (const [path, node] of Object.entries(run.nodes)) {
-    if (!node || !['running', 'completed', 'skipped', 'failed'].includes(node.status)
+    if (!node || !['running', 'uncertain', 'completed', 'skipped', 'failed'].includes(node.status)
       || !Number.isSafeInteger(node.attempt) || node.attempt < 0 || typeof node.inputHash !== 'string') {
       throw new Error(`Stored node ${path} is corrupt`);
     }
@@ -180,7 +182,7 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
     }
     const plan = copy(options.plan);
     const input = cloneJson(options.input);
-    const capabilities = options.capabilities.map((capability) => ({ ...capabilityMetadata(capability), execute: capability.execute }));
+    const capabilities = options.capabilities.map((capability) => ({ ...capabilityMetadata(capability), execute: capability.execute, ...(capability.reconcile ? { reconcile: capability.reconcile } : {}) }));
     await verifyWorkflowPlan(plan, { store, capabilities });
     const root = plan.workflows[plan.root]!;
     assertData(input, root.definition.input, 'Workflow input');
@@ -223,7 +225,7 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
         upstream: Object.fromEntries((node.depends_on ?? []).filter((name) => Object.hasOwn(outputs, name)).map((name) => [name, outputs[name]!])),
       });
       const nodes: WorkflowNode<JsonObject, never>[] = definition.nodes.map((node) => ({
-        id: node.name, label: node.brief ?? node.name, kind: node.icon_hint ?? (node.type === 'llm' ? 'llm' : 'apply'),
+        id: node.name, label: node.brief ?? node.name, kind: node.icon_hint ?? ((node.type === 'llm' || node.type === 'agent') ? 'llm' : 'apply'),
         depends_on: node.depends_on, trigger_rule: node.trigger_rule,
         when: node.when ? (outputs) => canonicalJson(resolveBinding(node.when!.binding, workflowInput, outputs)) === canonicalJson(node.when!.equals) : undefined,
         // Sub-workflows are handlers with isolated contexts. The DAG executor
@@ -235,7 +237,7 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
           try {
             check(signal);
             let mapped = resolveBindings(node.inputs ?? {}, workflowInput, outputs);
-            if (node.type === 'llm') {
+            if ((node.type === 'llm' || node.type === 'agent')) {
               if (['prompt', 'tools', 'produces'].some((key) => Object.hasOwn(mapped, key))) throw new Error(`${nodePath}: inputs cannot override prompt, tools or produces`);
               if (!node.prompt || !node.prompt.template.trim()) throw new Error(`${nodePath}: llm nodes require a prompt template`);
               mapped.prompt = cloneJson(json(node.prompt));
@@ -247,9 +249,13 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
               assertData(mapped, cliTemplate.definition.input, `${nodePath} template input`);
               mapped = resolveBindings(cliTemplate.definition.inputs, mapped, {});
             }
+            if (node.config !== undefined) {
+              if (Object.hasOwn(mapped, 'config')) throw new Error(`${nodePath}: inputs cannot override config`);
+              mapped.config = cloneJson(node.config);
+            }
             inputHash = hash(mapped);
             const childKey = node.type === 'sub-workflow' ? locked.children[node.name] : undefined;
-            const capability = node.type === 'sub-workflow' ? undefined : byCapability.get(node.type === 'llm' ? node.runner ?? 'llm' : node.type === 'remote-cli' ? node.runner ?? 'remote-cli' : node.function!);
+            const capability = node.type === 'sub-workflow' ? undefined : byCapability.get(node.type === 'code' ? node.function! : node.runner ?? node.type);
             if (node.type === 'sub-workflow' ? !childKey : !capability) throw new Error(`${nodePath}: missing locked execution target`);
             const inputSchema = childKey ? plan.workflows[childKey]!.definition.input : capability!.input;
             const outputSchema = childKey ? plan.workflows[childKey]!.definition.output : capability!.output;
@@ -261,6 +267,8 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
               terminalSaved.add(node.name);
               return { [node.name]: cloneJson(cached.output!) };
             }
+            let needsReconciliation = capability?.recovery === 'reconcile' && !!cached && ['running', 'uncertain'].includes(cached.status);
+            if (needsReconciliation && cached!.inputHash !== inputHash) throw new Error(`${nodePath}: cannot reconcile an operation with changed inputs`);
             const budget = 1 + (node.retry?.attempts ?? 0);
             while ((attemptsUsed.get(nodePath) ?? 0) < budget) {
               check(signal);
@@ -275,7 +283,7 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
               const cancelAttempt = () => attemptController.abort(signal.reason);
               signal.addEventListener('abort', cancelAttempt, { once: true });
               if (signal.aborted) cancelAttempt();
-              const timer = node.timeout_ms === undefined ? undefined : setTimeout(() => {
+              const timer = options.ignoreExecutionTimeouts || node.timeout_ms === undefined ? undefined : setTimeout(() => {
                 const error = new Error(`${nodePath} timed out after ${node.timeout_ms}ms`);
                 error.name = 'WorkflowNodeTimeoutError';
                 attemptController.abort(error);
@@ -296,23 +304,41 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
                 let output: JsonValue;
                 try {
                   if (childKey) {
-                    output = await flow(childKey, cloneJson(mapped), nodePath, attemptController.signal);
+                    if (node.repeat) {
+                      let childInput = cloneJson(mapped);
+                      let done = false;
+                      output = {};
+                      for (let iteration = 1; iteration <= node.repeat.max_iterations; iteration++) {
+                        const childOutput = await flow(childKey, childInput, `${nodePath}/iteration-${iteration}`, attemptController.signal);
+                        output = childOutput;
+                        if (canonicalJson(resolveBinding(node.repeat.until.binding, childOutput, {})) === canonicalJson(node.repeat.until.equals)) { done = true; break; }
+                        childInput = childOutput;
+                      }
+                      if (!done) throw new Error(`${nodePath}: repeat budget exhausted`);
+                    } else output = await flow(childKey, cloneJson(mapped), nodePath, attemptController.signal);
                   } else {
                     if (capability!.resource) releaseResource = await namedResource(capability!.resource).acquire(attemptController.signal);
                     releaseLeaf = await leaves.acquire(attemptController.signal);
                     check(attemptController.signal);
                     emitOpen = true;
-                    output = await capability!.execute(cloneJson(mapped), {
+                    const executionContext = {
                       runId, nodePath, attempt,
                       operationId: hash({ runId, nodePath, inputHash }),
                       signal: attemptController.signal,
-                      emit: (data) => {
+                      emit: (data: JsonObject) => {
                         if (!emitOpen) return;
                         const safeData = cloneJson(data);
                         assertData(safeData, { type: 'object' }, 'Capability event');
                         void persist(() => {}, { type: 'capability_event', nodePath, data: safeData }).catch(() => {});
                       },
-                    });
+                    };
+                    if (needsReconciliation) {
+                      const reconciliation = await capability!.reconcile!(cloneJson(mapped), executionContext);
+                      if (!reconciliation || !['completed', 'not-started', 'unknown'].includes(reconciliation.status)) throw new Error(`${nodePath}: invalid reconciliation result`);
+                      if (reconciliation.status === 'unknown') throw new Error(`${nodePath}: operation remains uncertain${reconciliation.reason ? ': ' + reconciliation.reason : ''}`);
+                      needsReconciliation = false;
+                      output = reconciliation.status === 'completed' ? reconciliation.output : await capability!.execute(cloneJson(mapped), executionContext);
+                    } else output = await capability!.execute(cloneJson(mapped), executionContext);
                   }
                 } finally { cleanupAttempt(); }
                 check(attemptController.signal);
@@ -327,8 +353,9 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
                 const error = persistenceFailure?.error ?? (attemptController.signal.aborted ? aborted(attemptController.signal) : caught);
                 if (persistenceFailure) throw error;
                 await persist((next) => {
-                  next.nodes[nodePath] = { status: 'failed', attempt, inputHash, error: message(error), completedAt: Date.now() };
+                  next.nodes[nodePath] = { status: capability?.recovery === 'reconcile' ? 'uncertain' : 'failed', attempt, inputHash, error: message(error), completedAt: Date.now() };
                 }, { type: 'node_attempt_failed', nodePath, data: { attempt, error: message(error) } });
+                needsReconciliation = capability?.recovery === 'reconcile';
                 if (signal.aborted || used >= budget) throw error;
               } finally {
                 cleanupAttempt();
@@ -341,7 +368,7 @@ export async function executeWorkflowPlan(options: ExecuteWorkflowPlanOptions): 
           } catch (error) {
             if (!persistenceFailure) {
               await persist((next) => {
-                next.nodes[nodePath] = { status: 'failed', attempt, inputHash, error: message(error), completedAt: Date.now() };
+                next.nodes[nodePath] = { status: ['running', 'uncertain'].includes(next.nodes[nodePath]?.status ?? '') ? 'uncertain' : 'failed', attempt, inputHash, error: message(error), completedAt: Date.now() };
               }, { type: 'node_failed', nodePath, data: { error: message(error) } });
             }
             terminalSaved.add(node.name);

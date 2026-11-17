@@ -46,7 +46,9 @@ export const NODE_SCHEMA = {
   brief: { type: 'string' },
   icon_hint: { type: 'string', enum: ['setup', 'llm', 'parse', 'validate', 'apply', 'finalize'] },
   description: { type: 'string' },
-  type: { type: 'string', required: true, enum: ['llm', 'code', 'sub-workflow', 'remote-cli'] },
+  type: { type: 'string', required: true },
+  config: { type: 'object' },
+  repeat: { type: 'object', schema: { max_iterations: { type: 'number', required: true }, until: { type: 'object', required: true } } },
   function: { type: 'string' },
   runner: { type: 'string' },
   template: { type: 'object', schema: REMOTE_CLI_TEMPLATE_REF_SCHEMA },
@@ -86,7 +88,11 @@ export const WORKFLOW_SCHEMA = {
 /* ── Enum value arrays (derived from schema — NOT duplicated) ─────────────── */
 
 export const ICON_HINTS = NODE_SCHEMA.icon_hint.enum;
-export const NODE_TYPES = NODE_SCHEMA.type.enum;
+export const NODE_TYPES = ['agent', 'llm', 'code', 'sub-workflow', 'remote-cli'] as const;
+export function isWorkflowNodeType(value: unknown): value is import('./dagExecutor').NodeType {
+  return typeof value === 'string' && ((NODE_TYPES as readonly string[]).includes(value)
+    || /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(value));
+}
 export const TRIGGER_RULES = NODE_SCHEMA.trigger_rule.enum;
 
 /* ── Runtime validation helpers ───────────────────────────────────────────── */

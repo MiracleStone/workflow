@@ -11,7 +11,7 @@ import { parse as parseYaml } from 'yaml';
 import {
   WORKFLOW_SCHEMA,
   NODE_SCHEMA,
-  NODE_TYPES,
+  isWorkflowNodeType,
   validateObject,
 } from './workflowSchema';
 
@@ -107,7 +107,7 @@ export function validateWorkflowYaml(
     }
 
     // Skip semantic checks if type is invalid
-    if (typeof n.type !== 'string' || !(NODE_TYPES as readonly string[]).includes(n.type)) continue;
+    if (!isWorkflowNodeType(n.type)) { at('invalid node type; custom types must be namespaced'); continue; }
 
     if (n.type !== 'remote-cli' && Object.hasOwn(n, 'template')) at('`template` is exclusive to type:remote-cli');
     if (n.type === 'remote-cli') {
@@ -117,7 +117,7 @@ export function validateWorkflowYaml(
     }
 
     // ── type: llm ──
-    if (n.type === 'llm') {
+    if (n.type === 'llm' || n.type === 'agent') {
       if (n.tools === undefined) at('type:llm requires `tools`');
       const toolList = Array.isArray(n.tools) ? n.tools : n.tools !== undefined ? [n.tools] : [];
       for (const t of toolList) {

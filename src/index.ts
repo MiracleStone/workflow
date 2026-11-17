@@ -11,3 +11,5 @@ export * from './remoteCliTemplates';
 export * from './planning';
 export * from './planRunner';
 export * from './optimization';
+
+export * from './nodeRegistry';

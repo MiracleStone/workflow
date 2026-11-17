@@ -1,4 +1,6 @@
 import { assertWorkflowName, definitionHash, parseWorkflowDefinition, workflowKey } from './definitions';
+import { WorkflowNodeRegistry } from './nodeRegistry';
+import { isWorkflowNodeType } from './workflowSchema';
 import { capabilityHash, capabilityMetadata, type WorkflowRegistry } from './registry';
 import { parseRemoteCliTemplate, remoteCliTemplateHash, RemoteCliTemplateRegistry } from './remoteCliTemplates';
 import { WorkflowConflictError, type LockedWorkflow, type PlannedWorkflowNode, type WorkflowBinding, type WorkflowCapability, type WorkflowDefinition, type WorkflowPlan, type WorkflowPlanner, type WorkflowPlanPolicy, type WorkflowStore } from './planTypes';
@@ -48,8 +50,11 @@ function checkedCapabilities(capabilities: WorkflowCapability[]): Map<string, Wo
   const byId = new Map<string, WorkflowCapability>();
   for (const capability of capabilities) {
     record(capability, 'Capability');
-    keys(capability, ['id', 'nodeType', 'version', 'description', 'input', 'output', 'effects', 'resource', 'execute'], 'Capability');
-    if (capability.nodeType !== undefined && capability.nodeType !== 'remote-cli') throw new Error(`Capability ${capability.id} has an invalid nodeType`);
+    keys(capability, ['id', 'nodeType', 'version', 'description', 'input', 'output', 'effects', 'resource', 'configSchema', 'recovery', 'reconcile', 'execute'], 'Capability');
+    if (capability.nodeType !== undefined && (!isWorkflowNodeType(capability.nodeType) || capability.nodeType === 'sub-workflow')) throw new Error(`Capability ${capability.id} has an invalid nodeType`);
+    if (capability.configSchema) assertDataSchema(capability.configSchema, `${capability.id}.configSchema`);
+    if (capability.recovery !== undefined && capability.recovery !== 'reconcile') throw new Error(`Capability ${capability.id} has invalid recovery`);
+    if (capability.recovery === 'reconcile' && typeof capability.reconcile !== 'function') throw new Error(`Capability ${capability.id} requires reconcile`);
     assertWorkflowName(capability.id, 'Capability id');
     assertWorkflowName(capability.version, `Capability ${capability.id} version`);
     if (typeof capability.description !== 'string' || typeof capability.execute !== 'function') throw new Error(`Capability ${capability.id} requires description and execute`);
@@ -63,15 +68,19 @@ function checkedCapabilities(capabilities: WorkflowCapability[]): Map<string, Wo
     capabilityMetadata(capability);
     byId.set(capability.id, capability);
   }
+  new WorkflowNodeRegistry([...byId.values()]);
   return byId;
 }
 
 function capabilityId(node: PlannedWorkflowNode): string | null {
-  return node.type === 'code' ? node.function! : node.type === 'llm' ? node.runner ?? 'llm' : node.type === 'remote-cli' ? node.runner ?? 'remote-cli' : null;
+  return node.type === 'sub-workflow' ? null : node.type === 'code' ? node.function! : node.runner ?? node.type;
 }
 
 function assertCapabilityType(node: PlannedWorkflowNode, capability: WorkflowCapability): void {
-  if ((node.type === 'remote-cli') !== (capability.nodeType === 'remote-cli')) throw new Error(`${node.name}: capability ${capability.id} cannot execute node type ${node.type}`);
+  const category = capability.nodeType;
+  if (category ? category !== node.type : !['code', 'llm', 'agent'].includes(node.type)) throw new Error(`${node.name}: capability ${capability.id} cannot execute node type ${node.type}`);
+  if (node.config !== undefined && !capability.configSchema) throw new Error(`${node.name}: capability does not declare configSchema`);
+  if (capability.configSchema) { const errors = validateData(node.config ?? {}, capability.configSchema); if (errors.length) throw new Error(errors.join('\n')); }
 }
 
 function limits(policy: WorkflowPlanPolicy): typeof DEFAULT_LIMITS {
@@ -80,7 +89,7 @@ function limits(policy: WorkflowPlanPolicy): typeof DEFAULT_LIMITS {
 }
 
 function checkNodeLimits(node: PlannedWorkflowNode, policy: WorkflowPlanPolicy, label: string): void {
-  if (node.type === 'llm' && (!node.prompt || typeof node.prompt.template !== 'string' || !node.prompt.template.trim())) {
+  if ((node.type === 'llm' || node.type === 'agent') && (!node.prompt || typeof node.prompt.template !== 'string' || !node.prompt.template.trim())) {
     throw new Error(`${label}: portable LLM nodes require a prompt with a non-empty template`);
   }
   const retries = node.retry?.attempts ?? 0;
@@ -168,10 +177,14 @@ function checkDataFlow(locked: LockedWorkflow, all: Record<string, LockedWorkflo
     const template = node.type === 'remote-cli' ? locked.remoteCliTemplates?.[node.name] : undefined;
     const input = template?.definition.input ?? capabilityInput;
     let bindings = node.inputs ?? {};
-    if (node.type === 'llm') {
+    if ((node.type === 'llm' || node.type === 'agent')) {
       if (['prompt', 'tools', 'produces'].some((name) => Object.hasOwn(bindings, name))) throw new Error(`${definition.name}.${node.name}: inputs cannot override prompt, tools or produces`);
       bindings = { ...bindings, prompt: { value: json(node.prompt!) }, tools: { value: json(node.tools ?? []) },
         ...(node.produces !== undefined ? { produces: { value: json(node.produces) } } : {}) };
+    }
+    if (node.config !== undefined) {
+      if (Object.hasOwn(bindings, 'config')) throw new Error(`${node.name}: inputs cannot override config`);
+      bindings = { ...bindings, config: { value: node.config } };
     }
     checkBindings(bindings, input, definition.input, outputs, `${definition.name}.${node.name}`);
     if (template) checkBindings(template.definition.inputs, capabilityInput, template.definition.input, new Map(), `${definition.name}.${node.name}.template`);
@@ -197,7 +210,7 @@ function validateClosure(plan: WorkflowPlan, capabilities: Map<string, WorkflowC
   const bounds = limits(plan.policy);
   const usedWorkflows = new Set<string>(), usedCapabilities = new Set<string>(), requiredWitnesses = new Set<string>();
   let count = 0;
-  const walk = (key: string, depth: number, ancestors: Set<string>, unconditional: boolean): void => {
+  const walk = (key: string, depth: number, ancestors: Set<string>, unconditional: boolean, multiplicity = 1): void => {
     if (depth > bounds.maxDepth) throw new Error(`Workflow closure exceeds maxDepth ${bounds.maxDepth}`);
     if (ancestors.has(key)) throw new Error(`Recursive workflow cycle at ${key}`);
     const locked = plan.workflows[key];
@@ -208,7 +221,7 @@ function validateClosure(plan: WorkflowPlan, capabilities: Map<string, WorkflowC
     const templateNames: string[] = [];
     const unconditionalNodes = new Map<string, boolean>();
     for (const node of locked.definition.nodes) {
-      if (++count > bounds.maxNodes) throw new Error(`Workflow closure exceeds maxNodes ${bounds.maxNodes}`);
+      if ((count += multiplicity) > bounds.maxNodes) throw new Error(`Workflow closure exceeds maxNodes ${bounds.maxNodes}`);
       checkNodeLimits(node, plan.policy, `${key}/${node.name}`);
       const guaranteed = unconditional && unconditionallyReachable(locked.definition, node.name, unconditionalNodes);
       const id = capabilityId(node);
@@ -230,7 +243,7 @@ function validateClosure(plan: WorkflowPlan, capabilities: Map<string, WorkflowC
         const child = childKey ? plan.workflows[childKey] : undefined;
         if (!child || child.definition.name !== node.subworkflow?.name
           || (node.subworkflow.version && child.definition.version !== node.subworkflow.version)) throw new Error(`${key}/${node.name}: invalid locked child`);
-        walk(childKey!, depth + 1, path, guaranteed);
+        walk(childKey!, depth + 1, path, guaranteed, multiplicity * (node.repeat?.max_iterations ?? 1));
       }
     }
     if (Object.keys(locked.children).some((name) => !childNames.includes(name))) throw new Error(`${key}: unexpected locked child`);
@@ -359,7 +372,8 @@ function diagnostic(error: unknown): string {
 
 export async function planWorkflow(options: {
   planner: WorkflowPlanner; task: string; input: JsonObject; constraints?: string[]; registry: WorkflowRegistry;
-  capabilities: WorkflowCapability[]; policy: WorkflowPlanPolicy; signal?: AbortSignal; maxAttempts?: number;
+  capabilities: WorkflowCapability[]; policy: WorkflowPlanPolicy; signal?: AbortSignal; maxAttempts?: number | null;
+  shouldRetry?: (failure: unknown) => boolean;
   remoteCliTemplates?: RemoteCliTemplateRegistry;
 }): Promise<{ plan: WorkflowPlan; yaml: string; rationale: string; attempts: number }> {
   abort(options.signal);
@@ -368,13 +382,15 @@ export async function planWorkflow(options: {
   if (typeof options.task !== 'string' || !options.task.trim() || options.task.length > 100_000) throw new Error('Planning requires a bounded task description');
   const constraints = copied(options.constraints ?? []);
   if (!Array.isArray(constraints) || constraints.some((item) => typeof item !== 'string' || item.length > 20_000) || constraints.length > 100) throw new Error('Invalid planning constraints');
-  const maxAttempts = options.maxAttempts ?? 3;
-  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS) throw new Error(`Planning maxAttempts must be between 1 and ${MAX_ATTEMPTS}`);
+  const maxAttempts = options.maxAttempts === undefined ? 3 : options.maxAttempts;
+  if (maxAttempts !== null && (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS)) {
+    throw new Error(`Planning maxAttempts must be between 1 and ${MAX_ATTEMPTS}`);
+  }
   const workflows = await options.registry.search(options.task, 20);
   const remoteCliTemplates = options.remoteCliTemplates ?? new RemoteCliTemplateRegistry(options.registry.store);
   const cliCatalog = await remoteCliTemplates.list();
   let diagnostics: string[] = [], previousYaml: string | undefined;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = 1; maxAttempts === null || attempt <= maxAttempts; attempt += 1) {
     abort(options.signal);
     let proposal: { yaml: string; rationale: string } | undefined;
     let plan: WorkflowPlan | undefined, failure: unknown;
@@ -404,6 +420,7 @@ export async function planWorkflow(options: {
     catch (error) { if (!(error instanceof WorkflowConflictError) || !(await options.registry.store.read(key))) throw error; }
     abort(options.signal);
     if (!failure && plan && proposal) return { plan, yaml: proposal.yaml, rationale: proposal.rationale, attempts: attempt };
+    if (failure && options.shouldRetry && !options.shouldRetry(failure)) throw failure;
     diagnostics = feedback;
     previousYaml = typeof proposal?.yaml === 'string' ? proposal.yaml.slice(0, 1_000_000) : undefined;
   }

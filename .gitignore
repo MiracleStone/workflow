@@ -3,3 +3,6 @@ dist/
 work/
 .cache/
 *.tgz
+!vendor/packages/*.tgz
+/native/bin/
+/native/obj/

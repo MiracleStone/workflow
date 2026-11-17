@@ -75,8 +75,8 @@ export function parseWorkflowDefinition(yaml: string, identity?: { name?: string
     if (node.type === 'code') {
       assertWorkflowName(node.function, `${node.name}.function`);
       if (node.subworkflow || node.runner || node.prompt || node.tools || node.template) throw new Error(`${node.name}: code node contains fields for another node type`);
-    } else if (node.type === 'llm') {
-      assertWorkflowName(node.runner ?? 'llm', `${node.name}.runner`);
+    } else if (node.type === 'llm' || node.type === 'agent') {
+      assertWorkflowName(node.runner ?? node.type, `${node.name}.runner`);
       if (node.function || node.subworkflow || node.template) throw new Error(`${node.name}: llm node contains fields for another node type`);
     } else if (node.type === 'remote-cli') {
       assertWorkflowName(node.runner ?? 'remote-cli', `${node.name}.runner`);
@@ -86,11 +86,23 @@ export function parseWorkflowDefinition(yaml: string, identity?: { name?: string
         assertWorkflowName(node.template.name, `${node.name}.template.name`);
         assertWorkflowName(node.template.version, `${node.name}.template.version`);
       }
-    } else {
+    } else if (node.type === 'sub-workflow') {
       if (node.function || node.runner || node.prompt || node.tools || node.template) throw new Error(`${node.name}: sub-workflow contains fields for another node type`);
       if (node.subworkflow?.source !== 'named') throw new Error(`${node.name}: portable sub-workflows must resolve a named registry definition`);
       assertWorkflowName(node.subworkflow.name, `${node.name}.subworkflow.name`);
       if (node.subworkflow.version) assertWorkflowName(node.subworkflow.version, `${node.name}.subworkflow.version`);
+    }
+    if (!['code', 'llm', 'agent', 'sub-workflow', 'remote-cli'].includes(node.type)) {
+      assertWorkflowName(node.runner ?? node.type, `${node.name}.runner`);
+      if (node.function || node.subworkflow || node.prompt || node.tools || node.template) throw new Error(`${node.name}: custom node contains reserved execution fields`);
+    }
+    if (node.config !== undefined && ['code', 'llm', 'agent', 'sub-workflow', 'remote-cli'].includes(node.type)) throw new Error(`${node.name}: config is for registered custom node types`);
+    if (node.repeat) {
+      if (node.type !== 'sub-workflow' || !Number.isSafeInteger(node.repeat.max_iterations) || node.repeat.max_iterations < 1 || node.repeat.max_iterations > 1000
+        || Object.keys(node.repeat).some((key) => !['max_iterations', 'until'].includes(key))) throw new Error(`${node.name}: repeat requires a bounded sub-workflow`);
+      if (!node.repeat.until || !Object.hasOwn(node.repeat.until, 'equals') || Object.keys(node.repeat.until).some((key) => !['binding', 'equals'].includes(key))) throw new Error(`${node.name}: repeat.until requires binding and equals`);
+      assertWorkflowBinding(node.repeat.until.binding, `${node.name}.repeat.until`);
+      if ('node' in node.repeat.until.binding) throw new Error(`${node.name}: repeat.until must bind to child output through input`);
     }
     for (const [key, binding] of Object.entries(node.inputs ?? {})) {
       assertWorkflowName(key, `${node.name} input key`);

@@ -251,9 +251,9 @@ export class WorkflowRegistry {
   }
 }
 
-export function capabilityMetadata<Value extends { execute: unknown }>(capability: Value): Omit<Value, 'execute'> {
-  const { execute: _execute, ...metadata } = capability;
-  return cloneJson(metadata as unknown as JsonValue) as unknown as Omit<Value, 'execute'>;
+export function capabilityMetadata<Value extends { execute: unknown; reconcile?: unknown }>(capability: Value): Omit<Value, 'execute' | 'reconcile'> {
+  const { execute: _execute, reconcile: _reconcile, ...metadata } = capability;
+  return cloneJson(metadata as unknown as JsonValue) as unknown as Omit<Value, 'execute' | 'reconcile'>;
 }
 
 export function capabilityHash(capability: Parameters<typeof capabilityMetadata>[0]): string {

@@ -1,0 +1,198 @@
+{
+  "formatVersion": 1,
+  "package": "@nomi/agent-link",
+  "version": "0.0.0",
+  "artifact": "9d7dc6c7a9b7a232d8f42990c42f0dd085d3b84c38cafc3223ba2a2e54548dac.tgz",
+  "sha256": "9d7dc6c7a9b7a232d8f42990c42f0dd085d3b84c38cafc3223ba2a2e54548dac",
+  "integrity": "sha512-Mti+xGGv9PxIhqhGdYl9nX6+Bmkkb+X+4C9Ln3nhMOit9zH7hzWXnT/I+QaIkr5LEyAvCjJbigckw2z+0i4m1g==",
+  "source": {
+    "project": "Nomi",
+    "path": "packages/agent-link",
+    "head": "1884213cebcc19ade007d5a189e55dfff4ec5051",
+    "workingTreeStatus": [
+      "M packages/agent-link/client.cjs",
+      " M packages/agent-link/client.d.ts",
+      " M packages/agent-link/connector.cjs",
+      " M packages/agent-link/connector.d.ts",
+      " M packages/agent-link/execution-bridge.cjs",
+      " M packages/agent-link/execution-bridge.d.ts",
+      " M packages/agent-link/fleet-server.cjs",
+      " M packages/agent-link/fleet-server.d.ts",
+      " M packages/agent-link/fleet.cjs",
+      " M packages/agent-link/package.json",
+      " M packages/agent-link/server.cjs",
+      " M packages/agent-link/test/client.test.cjs",
+      " M packages/agent-link/test/connector.test.cjs",
+      " M packages/agent-link/test/execution-bridge.test.cjs",
+      " M packages/agent-link/test/fleet-server.test.cjs",
+      "?? packages/agent-link/execution-multiplexer.cjs",
+      "?? packages/agent-link/execution-provider.cjs",
+      "?? packages/agent-link/private-transport.cjs",
+      "?? packages/agent-link/settled-rpc-archive.cjs",
+      "?? packages/agent-link/test/artifact-storage-fleet.test.cjs",
+      "?? packages/agent-link/test/artifact-storage.test.cjs",
+      "?? packages/agent-link/test/execution-private-directory.test.cjs",
+      "?? packages/agent-link/test/execution-provider.test.cjs",
+      "?? packages/agent-link/test/fixtures/",
+      "?? packages/agent-link/test/settled-rpc-archive.test.cjs",
+      "?? packages/agent-link/test/settled-rpc-before-read.test.cjs",
+      "?? packages/agent-link/test/settled-rpc-controller.test.cjs",
+      "?? packages/agent-link/test/settled-rpc-migration.test.cjs",
+      "?? packages/agent-link/test/settled-rpc-startup-overlap.test.cjs"
+    ],
+    "snapshot": "Current complete declared package files, including uncommitted and untracked files; not a release of HEAD alone."
+  },
+  "maintenance": "Editable source remains in upstream Nomi. This is an immutable npm release artifact, not a maintained source copy or an extracted independent source repository.",
+  "license": {
+    "declared": null,
+    "files": [],
+    "note": "Upstream package supplies no license declaration/file; no new license has been invented. Artifact is for authorized project consumption."
+  },
+  "exports": {
+    ".": "./server.cjs",
+    "./client": {
+      "types": "./client.d.ts",
+      "default": "./client.cjs"
+    },
+    "./execution": {
+      "types": "./execution-bridge.d.ts",
+      "default": "./execution-bridge.cjs"
+    },
+    "./fleet": {
+      "types": "./fleet-server.d.ts",
+      "default": "./fleet-server.cjs"
+    },
+    "./connector": {
+      "types": "./connector.d.ts",
+      "default": "./connector.cjs"
+    }
+  },
+  "files": [
+    {
+      "path": "client.cjs",
+      "size": 39420,
+      "sha256": "c923c68945bebb7b4bf712aef1b41adc425a4ebb99bb8287c12ff69665e09854"
+    },
+    {
+      "path": "client.d.ts",
+      "size": 1804,
+      "sha256": "c55e71767ab8efe93ce50f3777d33bad6353f129e820f345475e18a0c3362bee"
+    },
+    {
+      "path": "connector.cjs",
+      "size": 48997,
+      "sha256": "07f91fd00f6f548123cd4e08ec72927a682ab62c35d814557dc6fe90411c4008"
+    },
+    {
+      "path": "connector.d.ts",
+      "size": 2984,
+      "sha256": "7f9a5a0d629288a6f62ea14588825b4aa543506c75d2ea321cbe0bec6c435f0e"
+    },
+    {
+      "path": "directory-page.mjs",
+      "size": 8285,
+      "sha256": "34f34f787c5a20d7a3dae1e831bc50b82bd04c90fbbdc5a952862e8c15de3941"
+    },
+    {
+      "path": "directory-worker.mjs",
+      "size": 15447,
+      "sha256": "0fd808b62d4bf9a94745b87513908a78d2c17063ed1ca828fcc571c28e3584e8"
+    },
+    {
+      "path": "execution-bridge.cjs",
+      "size": 56399,
+      "sha256": "85b246d00b7b7052a9115af073ee738a9d90a2272eb6dcdcd2f3f95f3b65da54"
+    },
+    {
+      "path": "execution-bridge.d.ts",
+      "size": 5181,
+      "sha256": "e85b2871537bf7e9ad3a31ff0c06ca14b2af95b9dbe6e7440a33e9f7f7221a9c"
+    },
+    {
+      "path": "execution-multiplexer.cjs",
+      "size": 13899,
+      "sha256": "b0efdb5547c318b70b00d61fa6696076a2f9c3a76b0984ad4190b5887be8d525"
+    },
+    {
+      "path": "execution-provider.cjs",
+      "size": 5194,
+      "sha256": "4fe85822b8007f9c7b5bafb0790a0991cdd3a52a64a0fd4328b297dd2e118e80"
+    },
+    {
+      "path": "fleet-server.cjs",
+      "size": 37004,
+      "sha256": "0a5709e4c78f2e58dbdbfe9e95a69beba758eab722a10b9d4d33b0d262005db2"
+    },
+    {
+      "path": "fleet-server.d.ts",
+      "size": 3913,
+      "sha256": "cca062b92ac570717610823c102510714d0dc78858f787c8f340e891bbddf138"
+    },
+    {
+      "path": "fleet.cjs",
+      "size": 11034,
+      "sha256": "8a90410b6631572d04b55e28b93898b1a20f6d8f0aee5652a0ba1b4c6d949886",
+      "npmInstallNormalization": {
+        "rule": "npm bin-links fix-bin converts only a CRLF hashbang line to LF",
+        "sha256": "336fdfec2912afd3d654e53e1a1b3a0f3f5f4bd736eafc879100d10a11c7ec70",
+        "size": 11033
+      }
+    },
+    {
+      "path": "gateway.cjs",
+      "size": 11931,
+      "sha256": "9f54af9e6e007603a56e24fd080f5f6dea772cf379550dc6e7e3d2ee6cdfe5da"
+    },
+    {
+      "path": "manager.cjs",
+      "size": 4920,
+      "sha256": "192b00ad436fe2e3f349ebaf571ae332bf22201c42987c06704b26b1fba887fa"
+    },
+    {
+      "path": "onboarding.cjs",
+      "size": 4369,
+      "sha256": "3746996181c4ee9ce29fbd6ab32ecbe2b7e6f7029ea32e6c4399fe95aa039253"
+    },
+    {
+      "path": "package.json",
+      "size": 2045,
+      "sha256": "f286627c9d9cf4f19388b666f9bdfcaf0c088ca85b0c808c69d4a684bac1f38e"
+    },
+    {
+      "path": "private-json.cjs",
+      "size": 1447,
+      "sha256": "4265e9a8e123d6ad4cfae3258f61037d9d000983120b96a1b426da169913c0a1"
+    },
+    {
+      "path": "private-transport.cjs",
+      "size": 9312,
+      "sha256": "66a0143a9b2873bf11085277586abc7578d25afeadad45aca1973b52361f756d"
+    },
+    {
+      "path": "serve.cjs",
+      "size": 2653,
+      "sha256": "f6f0ee222e145b5233fd9ac5c629b16fc775a4bbf965db878367065fb631093e"
+    },
+    {
+      "path": "server.cjs",
+      "size": 34744,
+      "sha256": "a9afcd95490ff36e9f6f0bdceea8488959d8e48f293c16fbc2989189877539b1"
+    },
+    {
+      "path": "service.cjs",
+      "size": 23165,
+      "sha256": "e355c561587e26a174bb254dcb1bb64a24498ff3f88c348cbffddb29a93852c0"
+    },
+    {
+      "path": "settled-rpc-archive.cjs",
+      "size": 27670,
+      "sha256": "77bd7a8a3e5ab37f9f38b413735968ba635236936b46ad078b9dd635d755e77b"
+    },
+    {
+      "path": "site-worker.mjs",
+      "size": 4242,
+      "sha256": "169076b932a041b81e0b99fe77cba920ae6744458cac26a754b88f24901db880"
+    }
+  ],
+  "createdAt": "2026-11-02T11:38:42.905Z"
+}

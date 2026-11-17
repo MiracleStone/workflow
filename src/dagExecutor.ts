@@ -94,7 +94,7 @@ export type TriggerRule =
   | 'all_done';
 
 /** Declarative node `type` — decides how the node runs (independent of `kind`). */
-export type NodeType = 'llm' | 'code' | 'sub-workflow' | 'remote-cli';
+export type NodeType = 'agent' | 'llm' | 'code' | 'sub-workflow' | 'remote-cli' | `${string}.${string}`;
 
 /** Consumer-owned sub-workflow source and optional immutable version. */
 export interface SubworkflowRef {

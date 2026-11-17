@@ -22,7 +22,11 @@ export class WorkflowConflictError extends Error {
 export interface WorkflowCapability {
   id: string;
   /** A specialized execution category; omitted capabilities serve code/llm nodes. */
-  nodeType?: 'remote-cli';
+  nodeType?: import('./dagExecutor').NodeType;
+  configSchema?: DataSchema;
+  /** Reconcile interrupted external effects before another execution. */
+  recovery?: 'reconcile';
+  reconcile?(input: JsonObject, context: CapabilityExecutionContext): Promise<CapabilityReconciliation>;
   version: string;
   description: string;
   input: DataSchema;
@@ -33,6 +37,11 @@ export interface WorkflowCapability {
   resource?: string;
   execute(input: JsonObject, context: CapabilityExecutionContext): Promise<JsonValue>;
 }
+
+export type CapabilityReconciliation =
+  | { status: 'completed'; output: JsonValue }
+  | { status: 'not-started' }
+  | { status: 'unknown'; reason?: string };
 
 export interface CapabilityExecutionContext {
   runId: string;
@@ -58,7 +67,10 @@ export interface PlannedWorkflowNode {
   name: string;
   brief?: string;
   icon_hint?: 'setup' | 'llm' | 'parse' | 'validate' | 'apply' | 'finalize';
-  type: 'code' | 'llm' | 'sub-workflow' | 'remote-cli';
+  type: import('./dagExecutor').NodeType;
+  config?: JsonObject;
+  /** Each iteration consumes the preceding child's output as its input. */
+  repeat?: { max_iterations: number; until: WorkflowCondition };
   description?: string;
   depends_on?: string[];
   trigger_rule?: 'all_success' | 'one_success' | 'none_failed_min_one_success' | 'all_done';
@@ -155,7 +167,7 @@ export interface WorkflowPlannerRequest {
   constraints: string[];
   /** Caller-owned grants and required operations; proposals cannot change them. */
   policy: WorkflowPlanPolicy;
-  capabilities: Omit<WorkflowCapability, 'execute'>[];
+  capabilities: Omit<WorkflowCapability, 'execute' | 'reconcile'>[];
   workflows: RegisteredWorkflow[];
   remoteCliTemplates?: RegisteredRemoteCliTemplate[];
   diagnostics: string[];
@@ -176,7 +188,7 @@ export interface WorkflowRunEvent {
 }
 
 export interface WorkflowNodeRecord {
-  status: 'running' | 'completed' | 'skipped' | 'failed';
+  status: 'running' | 'uncertain' | 'completed' | 'skipped' | 'failed';
   attempt: number;
   inputHash: string;
   output?: JsonValue;

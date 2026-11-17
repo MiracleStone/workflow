@@ -5,8 +5,9 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const work = join(root, 'work', `consumer-${Date.now()}`);
+const work = resolve('F:/CodexWorktrees', `workflow-consumer-${Date.now()}`);
 mkdirSync(work, { recursive: true });
+writeFileSync(join(work, 'ownership.json'), JSON.stringify({ absolutePath: work, task: 'workflow-independent-consumer', purpose: 'isolated packed package acceptance', retention: 'acceptance-evidence' }));
 const npmCli = process.env.npm_execpath;
 if (!npmCli) throw new Error('Run this script with npm run test:consumers');
 function npm(args, cwd) {
@@ -48,5 +49,8 @@ const second = execFileSync(process.execPath, ['recovery.mjs', 'state'], { cwd: 
 assert.equal(JSON.parse(first).capabilityCalls, 1);
 assert.equal(JSON.parse(second).capabilityCalls, 0);
 const metadata = JSON.parse(readFileSync(join(consumer, 'node_modules/@nomi-ai/workflow/package.json')));
-assert.deepEqual(Object.keys(metadata.dependencies), ['yaml']);
-console.log('Isolated packed consumer passed: ESM, CommonJS, NodeNext declarations and persistent recovery.');
+assert.deepEqual(Object.keys(metadata.dependencies).sort(), ['@earendil-works/pi-coding-agent', '@nomi/agent-link', '@opencode-ai/sdk', 'opencode-ai', 'ws', 'yaml'].sort());
+assert.deepEqual(metadata.bundledDependencies, ['@nomi/agent-link']);
+writeFileSync(join(consumer, 'runtime.mjs'), readFileSync(join(root, 'examples/runtime-owned-command.mjs')));
+execFileSync(process.execPath, ['runtime.mjs', join(work, 'runtime-evidence')], { cwd: consumer, stdio: 'inherit', timeout: 120000 });
+console.log('Isolated packed consumer passed: ESM, CommonJS, NodeNext declarations, persistent recovery and independent Windows Runtime execution with exit/evidence proof. Evidence: ' + work);

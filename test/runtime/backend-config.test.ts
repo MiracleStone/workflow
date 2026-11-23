@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { backendIdentity, backendLaunch } from "../../src/runtime/backend.js";
 import { lockRun, parseConfig } from "../../src/runtime/contracts.js";
+import { testedCodexVersion } from "../../src/runtime/protocol.js";
 import { assertBackendRuntime, backendExecutableHash } from "../../src/runtime/runtime.js";
 import { atomicJson, canonical, hash } from "../../src/runtime/util.js";
 import { config } from "./config.js";
@@ -21,7 +25,71 @@ test("legacy config normalization does not add backend or change its hash", () =
     codexHome: path.resolve(config.codexHome), executable: path.resolve(config.executable) };
   assert.deepEqual(parsed, expected);
   assert.equal(Object.hasOwn(parsed, "backend"), false);
+  assert.equal(Object.hasOwn(parsed, "codexExecutableOverride"), false);
   assert.equal(hash(canonical(parsed)), hash(canonical(expected)));
+});
+
+test("a Codex executable pin preserves account identity and binds the actual version and launch binary", async (t) => {
+  const root = await fixture("codex-executable-override"), executable = path.join(root, "codex-pinned.exe");
+  const original = parseConfig({ ...config, executable: path.join(root, "historic-codex.exe"), executableArgs: ["app-server"] });
+  const bytes = Buffer.from("pinned executable fixture");
+  await writeFile(executable, bytes);
+  const pinned = parseConfig({ ...original, codexExecutableOverride: { path: executable, sha256: hash(bytes) } });
+  const stdout = `codex-cli ${testedCodexVersion}\n`;
+  const probe = t.mock.method(childProcess, "spawnSync", (() => ({ pid: 1, output: [null, stdout, ""], stdout, stderr: "", status: 0, signal: null })) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(backendIdentity(pinned), backendIdentity(original));
+    assert.equal(pinned.executable, original.executable);
+    assert.equal((await backendLaunch(original, root)).executable, original.executable);
+    const launch = await backendLaunch(pinned, root);
+    assert.equal(launch.executable, executable);
+    assert.deepEqual(launch.args, original.executableArgs);
+    assert.equal(launch.env.CODEX_HOME, original.codexHome);
+    assert.equal(await backendExecutableHash(pinned), hash(bytes));
+    assertBackendRuntime(pinned);
+    assert.deepEqual(probe.mock.calls[0]?.arguments.slice(0, 2), [executable, ["--version"]]);
+
+    probe.mock.mockImplementation((() => ({ pid: 1, output: [null, "codex-cli 0.0.0", ""], stdout: "codex-cli 0.0.0", stderr: "", status: 0, signal: null })) as typeof childProcess.spawnSync);
+    assert.throws(() => assertBackendRuntime(pinned), /codex_version_unsupported/);
+
+    await writeFile(executable, "replacement bytes");
+    assert.throws(() => assertBackendRuntime(pinned), /codex_executable_override_sha256_mismatch/);
+    assert.equal(probe.mock.callCount(), 2);
+    await assert.rejects(backendLaunch(pinned, root), /codex_executable_override_sha256_mismatch/);
+    await assert.rejects(backendExecutableHash(pinned), /codex_executable_override_sha256_mismatch/);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("Codex executable pins reject malformed values, standalone providers and non-file paths", async () => {
+  const root = await fixture("codex-executable-override-rejection"), sha256 = "0".repeat(64);
+  for (const pin of [null, { path: "relative.exe", sha256 }, { path: root, sha256: "invalid" }, { path: root, sha256, args: [] }])
+    assert.throws(() => parseConfig({ ...config, codexExecutableOverride: pin }), /invalid_codex_executable_override/);
+  for (const provider of ["pi", "opencode", "none"] as const)
+    assert.throws(() => parseConfig({ ...standalone(provider), codexExecutableOverride: { path: root, sha256 } }), /codex_executable_override_requires_codex/);
+  for (const file of [root, path.join(root, "missing.exe")]) {
+    const pinned = parseConfig({ ...config, codexExecutableOverride: { path: file, sha256 } });
+    assert.throws(() => assertBackendRuntime(pinned), /codex_executable_override_not_file/);
+    await assert.rejects(backendLaunch(pinned, root), /codex_executable_override_not_file/);
+  }
+  const directory = path.join(root, "binaries"), alias = path.join(root, "alias");
+  await mkdir(directory);
+  await writeFile(path.join(directory, "codex.exe"), "pinned executable fixture");
+  await symlink(directory, alias, process.platform === "win32" ? "junction" : "dir");
+  const pinned = parseConfig({ ...config, codexExecutableOverride: { path: path.join(alias, "codex.exe"), sha256: hash("pinned executable fixture") } });
+  assert.throws(() => assertBackendRuntime(pinned), /codex_executable_override_not_file/);
+  await assert.rejects(backendLaunch(pinned, root), /codex_executable_override_not_file/);
+});
+
+test("native reasoning choices preserve max and ultra in locked profile configuration", () => {
+  for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
+    const parsed = parseConfig({ ...config, profiles: { test: { ...config.profiles.test!, effort } } });
+    assert.equal(parsed.profiles.test!.effort, effort);
+  }
+  assert.throws(() => parseConfig({ ...config, profiles: { test: { ...config.profiles.test!, effort: "automatic" } } }), /invalid_effort/);
 });
 
 test("unbounded local config omits work timers and numeric resource requirements", () => {
@@ -111,6 +179,22 @@ test("structured output locks a declared local Codex evidence destination", asyn
     return lockRun("run", project, contract, settings, hash("runtime"));
   };
   assert.deepEqual((await lock(task)).contract.tasks[0]?.structuredOutput, output);
+  const writable = { ...task, role: "worker", ephemeral: true, structuredOutput: { ...output, workspaceWrites: true } };
+  const writeConfig = { ...config, profiles: { ...config.profiles, test: { ...config.profiles.test!, sandbox: "workspace-write" as const } } };
+  assert.deepEqual((await lock(writable, writeConfig)).contract.tasks[0]?.structuredOutput, writable.structuredOutput);
+  const retained = { ...writable, ephemeral: undefined, sessionPersistence: "retained", sessionTitle: "Nomi · Develop" };
+  const lockedRetained = (await lock(retained, writeConfig)).contract.tasks[0]!;
+  assert.equal(lockedRetained.sessionPersistence, "retained");
+  assert.equal(lockedRetained.sessionTitle, retained.sessionTitle);
+  await assert.rejects(lock({ ...retained, ephemeral: true }, writeConfig), /retained_session_scope_rejected/);
+  await assert.rejects(lock({ ...retained, peers: ["other"] }, writeConfig), /retained_session_scope_rejected/);
+  await assert.rejects(lock({ ...retained, sessionTitle: "invalid\nname" }, writeConfig), /invalid_session_title/);
+  await assert.rejects(lock({ ...writable, ephemeral: undefined }), /structured_output_scope_rejected/);
+  await assert.rejects(lock({ ...writable, role: "planner" }), /structured_output_scope_rejected/);
+  await assert.rejects(lock({ ...writable, structuredOutput: { ...output, workspaceWrites: false } }), /structured_output_scope_rejected/);
+  const readOnly = { ...config, profiles: { ...config.profiles, test: { ...config.profiles.test!, sandbox: "read-only" as const } } };
+  await assert.rejects(lock(writable, readOnly), /structured_output_scope_rejected/);
+  await assert.rejects(lock({ ...writable, peers: ["other"] }), /ephemeral_session_scope_rejected/);
   await assert.rejects(lock(task, parseConfig(standalone("pi"))), /structured_output_scope_rejected/);
   await assert.rejects(lock({ ...task, structuredOutput: { ...output, obligation: "unbound" } }), /structured_output_scope_rejected/);
   await assert.rejects(lock({ ...task, evidence: [{ ...task.evidence[0], file: ".stage/result.json:other" }] }), /invalid_structured_output_path/);

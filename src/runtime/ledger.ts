@@ -13,6 +13,8 @@ import {
 import { assert, canonical, hash, id, monotonicNow } from "./util.js";
 import type { Birth, ExitProof } from "./process.js";
 import type { NativeRpcDiagnostic } from "./codex.js";
+import type { CodexTokenUsage } from "./codex-token-usage.js";
+import type { VerifiedTurnProfile } from "./codex-turn-profile.js";
 import { initializeProjection, recordProjection, summarizeRun, summarizeTasks, summarizeAttempt } from "./projection.js";
 
 export interface Attempt {
@@ -36,6 +38,7 @@ export interface Attempt {
     | "uncertain";
   occupancy: boolean;
   turn: boolean;
+  waitingFor?: "thread-writer";
   born?: Birth;
   session?: {
     provider: "codex" | "pi" | "opencode" | "dsh";
@@ -47,6 +50,9 @@ export interface Attempt {
     turnId?: string;
   };
   proof?: ExitProof;
+  tokenUsage?: CodexTokenUsage;
+  verifiedTurnProfile?: VerifiedTurnProfile;
+  taskSessionTokenTotal?: CodexTokenUsage["total"];
   result?: { code: string; evidence: string[]; nativeRpc?: NativeRpcDiagnostic };
   cancel: boolean;
   createdAt: number;
@@ -98,6 +104,8 @@ export class Ledger {
   readonly db: DatabaseSync;
   closed = false;
   private savepoint = 0;
+  private peerRunVersion = "";
+  private peerRunsPresent = false;
   constructor(readonly root: string) {
     mkdirSync(root, { recursive: true });
     this.db = new DatabaseSync(path.join(root, "host.sqlite"));
@@ -143,6 +151,15 @@ export class Ledger {
     return (
       this.db.prepare("SELECT data FROM runs").all() as { data: string }[]
     ).map((x) => JSON.parse(x.data) as LockedRun);
+  }
+  hasPeerRuns(): boolean {
+    const revision = this.db.prepare("SELECT count(*) AS count, max(rowid) AS last FROM runs").get() as { count: number; last: number | null };
+    const version = `${revision.count}:${revision.last}`;
+    if (version !== this.peerRunVersion) {
+      this.peerRunsPresent = Boolean(this.db.prepare("SELECT 1 FROM runs, json_each(runs.data, '$.contract.tasks') AS task WHERE json_array_length(task.value, '$.peers') > 0 LIMIT 1").get());
+      this.peerRunVersion = version;
+    }
+    return this.peerRunsPresent;
   }
   latestTaskWorkspaceRun(workspaceId: string): string | undefined {
     const row = this.db.prepare("SELECT id FROM runs WHERE json_extract(data, '$.taskWorkspaceId')=? ORDER BY rowid DESC LIMIT 1")
@@ -240,6 +257,19 @@ export class Ledger {
       );
     const run = this.db.prepare("SELECT data FROM runs WHERE id=?").get(value.runId) as { data: string } | undefined;
     if (run) recordProjection(this, summarizeAttempt(value, JSON.parse(run.data) as LockedRun));
+    });
+  }
+  recordTokenUsage(attemptId: string, usage: CodexTokenUsage, taskSession?: { total?: CodexTokenUsage["total"] }): boolean {
+    return this.atomic(() => {
+      const attempt = this.attempt(attemptId);
+      if (attempt.phase !== "owned" || !attempt.occupancy || !attempt.turn || attempt.cancel || this.runCancellation(attempt.runId) ||
+          attempt.session?.provider !== "codex" || attempt.session.threadId !== usage.threadId || attempt.session.turnId !== usage.turnId) return false;
+      if (taskSession) {
+        attempt.taskSessionTokenTotal = usage.total;
+        if (taskSession.total) attempt.tokenUsage = { ...usage, total: taskSession.total };
+      } else attempt.tokenUsage = usage;
+      this.put(attempt);
+      return true;
     });
   }
   prepare(
@@ -581,6 +611,7 @@ export class Ledger {
     attempt.proof = proof;
     attempt.occupancy = false;
     attempt.turn = false;
+    delete attempt.waitingFor;
     this.put(attempt);
     const gate = this.quota(attempt.group);
     if (gate.kind === "probing" && gate.probe === attempt.id) {

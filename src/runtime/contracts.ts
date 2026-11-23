@@ -1,6 +1,6 @@
 import { readFile, realpath, stat, lstat } from "node:fs/promises";
 import path from "node:path";
-import { backendExecutableHash } from "./runtime.js";
+import { backendExecutableHash, parseCodexExecutableOverride } from "./runtime.js";
 import { assert, canonical, hash, json } from "./util.js";
 import { loadArtifactAccess, type ArtifactConfigBinding } from "./artifact-access.js";
 import { loadTrustedCommands, type CommandBinding } from "./commands.js";
@@ -16,7 +16,8 @@ export interface Demand {
 }
 export interface Profile {
   model: string;
-  effort: "low" | "medium" | "high" | "xhigh";
+  effort: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+  requireVerifiedTurns?: true;
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
   network: boolean;
 }
@@ -50,6 +51,7 @@ export interface TeamConfig {
   stateRoot: string;
   workspaceRoot: string;
   executable: string;
+  codexExecutableOverride?: { path: string; sha256: string };
   executableArgs: string[];
   codexHome: string;
   capacity: Demand;
@@ -92,6 +94,25 @@ export interface ArtifactInput {
   obligation: string;
   destination: string;
 }
+export interface NativePlanHandoff {
+  sourceKey: string;
+  operationId: string;
+  runId: string;
+  attemptId: string;
+  threadId: string;
+  turnId: string;
+  planDigest: string;
+}
+
+export interface NativeTaskSessionRetry {
+  operationId: string;
+  nativeOperationId: string;
+  attemptId: string;
+  threadId: string;
+  turnId: string;
+  recoveryId: string;
+}
+
 export interface Task {
   id: string;
   dependsOn: string[];
@@ -113,7 +134,12 @@ export interface Task {
   artifactBytes?: number;
   execution?: { kind: "closed-command"; command: string; disconnect: "cancel" | "finish-local" };
   ephemeral?: true;
-  structuredOutput?: { obligation: string; schema: Record<string, unknown> };
+  sessionPersistence?: "retained";
+  sessionTitle?: string;
+  taskSession?: { key: string; role: "developer" | "reviewer"; forbiddenThreadId?: string;
+    predecessor?: { operationId: string; threadId: string; handoffTurnId?: string };
+    planningHandoff?: NativePlanHandoff; retry?: NativeTaskSessionRetry };
+  structuredOutput?: { obligation: string; schema: Record<string, unknown>; workspaceWrites?: true };
 }
 export interface Contract {
   id: string;
@@ -234,6 +260,7 @@ export function parseConfig(value: unknown): TeamConfig {
   object(value);
   const backend = value.backend === undefined ? undefined : parseBackend(value.backend);
   const standalone = backend !== undefined && backend.provider !== "codex";
+  const codexExecutableOverride = parseCodexExecutableOverride(value.codexExecutableOverride, backend?.provider);
   safeId(value.teamId);
   text(value.stateRoot);
   const stateRoot = path.resolve(value.stateRoot);
@@ -314,9 +341,11 @@ export function parseConfig(value: unknown): TeamConfig {
     safeId(key);
     object(profile);
     text(profile.model);
+    assert(profile.requireVerifiedTurns === undefined || profile.requireVerifiedTurns === true &&
+      (backend?.provider ?? "codex") === "codex", "verified_turns_require_codex");
     assert(!standalone || backend?.provider === "none" || profile.sandbox === "danger-full-access" && profile.network === true, "standalone_policy_unsupported");
     assert(
-      ["low", "medium", "high", "xhigh"].includes(String(profile.effort)),
+      ["low", "medium", "high", "xhigh", "max", "ultra"].includes(String(profile.effort)),
       "invalid_effort",
     );
     assert(
@@ -376,6 +405,7 @@ export function parseConfig(value: unknown): TeamConfig {
     workspaceRoot,
     codexHome: standalone ? stateRoot : path.resolve(value.codexHome as string),
     executable: standalone ? process.execPath : path.resolve(value.executable as string),
+    ...(codexExecutableOverride ? { codexExecutableOverride } : {}),
     executableArgs: standalone ? [] : value.executableArgs as string[],
     ...(backend ? { backend } : {}),
     capacity: parseDemand(unbounded && value.capacity === undefined ? neutral : value.capacity),
@@ -557,6 +587,53 @@ export async function lockRun(
       && t.execution === undefined && (t.worker === undefined || t.worker === "local")
       && !(t.peers as string[] | undefined)?.length && !(t.steerTargets as string[] | undefined)?.length;
     if (t.ephemeral !== undefined) assert(t.ephemeral === true && localCodexOneShot, "ephemeral_session_scope_rejected");
+    if (t.sessionPersistence !== undefined) assert(t.sessionPersistence === "retained" && !t.ephemeral && localCodexOneShot,
+      "retained_session_scope_rejected");
+    if (t.sessionTitle !== undefined) assert(t.sessionPersistence === "retained" && typeof t.sessionTitle === "string" &&
+      t.sessionTitle.length > 0 && t.sessionTitle.length <= 240 && !/[\r\n\0]/.test(t.sessionTitle), "invalid_session_title");
+    let taskSession: Task["taskSession"];
+    if (t.taskSession !== undefined) {
+      const binding = t.taskSession;
+      object(binding);
+      assert(t.sessionPersistence === "retained" && taskWorkspaceId !== undefined && t.retries === 0 &&
+        Object.keys(binding).every(key => ["key", "role", "forbiddenThreadId", "predecessor", "planningHandoff", "retry"].includes(key)) &&
+        typeof binding.key === "string" && /^[a-f0-9]{64}$/.test(binding.key) &&
+        (binding.role === "developer" && (t.role === "worker" || t.role === "planner") && binding.forbiddenThreadId === undefined ||
+         binding.role === "reviewer" && t.role === "verifier" && typeof binding.forbiddenThreadId === "string" &&
+           binding.forbiddenThreadId.length > 0 && binding.forbiddenThreadId.length < 256), "invalid_task_session");
+      const predecessor = binding.predecessor;
+      if (predecessor !== undefined) {
+        object(predecessor);
+        assert(Object.keys(predecessor).filter(key => key !== "handoffTurnId").sort().join() === "operationId,threadId" &&
+          typeof predecessor.operationId === "string" && /^[a-f0-9-]{36}$/.test(predecessor.operationId) &&
+          typeof predecessor.threadId === "string" && /^[a-f0-9-]{36}$/.test(predecessor.threadId) &&
+          (predecessor.handoffTurnId === undefined || binding.role === "reviewer" &&
+            typeof predecessor.handoffTurnId === "string" && /^[a-f0-9-]{36}$/.test(predecessor.handoffTurnId)) &&
+          predecessor.threadId !== binding.forbiddenThreadId, "invalid_task_session_predecessor");
+      }
+      const planningHandoff = binding.planningHandoff;
+      if (planningHandoff !== undefined) {
+        object(planningHandoff);
+        assert(binding.role === "developer" && t.role === "worker" && !predecessor &&
+          Object.keys(planningHandoff).sort().join() === "attemptId,operationId,planDigest,runId,sourceKey,threadId,turnId" &&
+          [planningHandoff.sourceKey, planningHandoff.planDigest].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
+          planningHandoff.sourceKey !== binding.key &&
+          [planningHandoff.operationId, planningHandoff.runId, planningHandoff.attemptId, planningHandoff.threadId,
+            planningHandoff.turnId].every(value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value)),
+        "invalid_task_session_planning_handoff");
+      }
+      const retry = binding.retry;
+      if (retry !== undefined) {
+        object(retry);
+        assert(Object.keys(retry).sort().join() === "attemptId,nativeOperationId,operationId,recoveryId,threadId,turnId" &&
+          [retry.attemptId, retry.operationId, retry.recoveryId, retry.threadId, retry.turnId].every(value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value)) &&
+          typeof retry.nativeOperationId === "string" && /^sha256:[a-f0-9]{64}$/.test(retry.nativeOperationId) &&
+          retry.threadId !== binding.forbiddenThreadId && t.role !== "planner" && !predecessor && !planningHandoff,
+        "invalid_task_session_retry");
+      }
+      taskSession = { key: binding.key, role: binding.role, ...(binding.forbiddenThreadId && { forbiddenThreadId: binding.forbiddenThreadId }),
+        ...(predecessor && { predecessor }), ...(planningHandoff && { planningHandoff }), ...(retry && { retry }) } as Task["taskSession"];
+    }
     let structuredOutput: Task["structuredOutput"];
     if (t.structuredOutput !== undefined) {
       const output = t.structuredOutput;
@@ -564,15 +641,19 @@ export async function lockRun(
       safeId(output.obligation);
       object(output.schema);
       const result = evidence.find(entry => entry.id === output.obligation);
-      assert(Object.keys(output).sort().join() === "obligation,schema" && result && localCodexOneShot,
+      assert(Object.keys(output).filter(key => key !== "workspaceWrites").sort().join() === "obligation,schema" && result && localCodexOneShot,
       "structured_output_scope_rejected");
       assert(result.file.split(/[\\/]/).every(part => /^[A-Za-z0-9._-]+$/.test(part)
         && part !== "." && !part.endsWith(".") && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part)),
       "invalid_structured_output_path");
       assert(output.schema.type === "object" && output.schema.additionalProperties === false
         && Buffer.byteLength(canonical(output.schema)) <= 16 * 1024, "invalid_structured_output_schema");
-      structuredOutput = { obligation: output.obligation, schema: output.schema };
+      if (output.workspaceWrites !== undefined) assert(output.workspaceWrites === true && (t.ephemeral === true || t.sessionPersistence === "retained") &&
+        t.role === "worker" && config.profiles[t.profile]!.sandbox === "workspace-write", "structured_output_scope_rejected");
+      structuredOutput = { obligation: output.obligation, schema: output.schema,
+        ...(output.workspaceWrites === true ? { workspaceWrites: true as const } : {}) };
     }
+    if (taskSession) assert(structuredOutput && (t.role === "worker" || !structuredOutput.workspaceWrites), "invalid_task_session");
     const inputArtifacts: ArtifactInput[] = [];
     assert(
       t.inputArtifacts === undefined || Array.isArray(t.inputArtifacts),
@@ -622,6 +703,9 @@ export async function lockRun(
       ...(t.artifactBytes ? { artifactBytes: t.artifactBytes as number } : {}),
       ...(t.execution ? { execution: t.execution as unknown as NonNullable<Task["execution"]> } : {}),
       ...(t.ephemeral === true ? { ephemeral: true as const } : {}),
+      ...(t.sessionPersistence === "retained" ? { sessionPersistence: "retained" as const } : {}),
+      ...(t.sessionTitle !== undefined ? { sessionTitle: t.sessionTitle as string } : {}),
+      ...(taskSession ? { taskSession } : {}),
       ...(structuredOutput ? { structuredOutput } : {}),
     });
   }

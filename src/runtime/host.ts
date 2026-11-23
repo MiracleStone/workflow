@@ -26,7 +26,7 @@ import {
 } from "./process.js";
 import { backendCapabilities, backendIdentity, backendLaunch, backendProvider, connectBackend, type AgentSession } from "./backend.js";
 import { NativeReaders } from "./native-readers.js";
-import { NativeRpcError } from "./codex.js";
+import { NativeRpcError, TaskSessionWriterBusyError } from "./codex.js";
 import { SessionArchive } from "./session-archive.js";
 import { artifactDataJob } from "./artifact-data.js";
 import { artifactAssignment, artifactAssignmentFile, artifactAuthorization, checkArtifactBinding, issueArtifactAssignment, loadArtifactAccess } from "./artifact-access.js";
@@ -37,6 +37,7 @@ import {
   verifyEvidence,
 } from "./evidence.js";
 import { authorizeRuntimeResume, reconcileRuntimeOperation } from "./reconciliation.js";
+import { openTaskSession, recoverTaskSession } from "./task-session.js";
 import { WorkflowBoundary } from "./workflow.js";
 import { observe } from "./observation.js";
 import { assertArtifactPath } from "./lan-store.js";
@@ -169,6 +170,13 @@ export class Host {
           await checkArtifactBinding(this.config, this.ledger.run(attempt.runId).artifactBinding);
           attempt.phase = "delivering"; this.ledger.put(attempt); deliveries.push(attempt); continue;
         }
+        if (attempt.phase === "owned" && attempt.session && !attempt.cancel) {
+          const delivery = await this.recoverTaskSessionDelivery(attempt, proof).catch(error => {
+            this.ledger.setMeta(`task-session-recovery-error:${attempt.id}`, { code: safeCode(error), at: Date.now() });
+            return undefined;
+          });
+          if (delivery) { deliveries.push(delivery); continue; }
+        }
         this.ledger.release(attempt.id, proof, this.config);
         const updated = this.ledger.attempt(attempt.id);
         if (updated.phase !== "completed") {
@@ -207,7 +215,56 @@ export class Host {
       this.ledger.attempts().some((a) => a.occupancy && !deliveries.some(delivery => delivery.id === a.id)) ||
         this.ledger.readers().some((r) => r.occupancy),
     );
-    if (this.ledger.getMeta("recovering") !== true) for (const delivery of deliveries) void this.resumeDelivery(delivery).catch(() => {});
+    if (this.ledger.getMeta("recovering") !== true) {
+      const sessionDeliveries: Promise<void>[] = [];
+      for (const delivery of deliveries) {
+        const run = this.ledger.run(delivery.runId);
+        const retained = run.contract.tasks.some(task => task.id === delivery.taskId && task.taskSession);
+        const finished = this.resumeDelivery(delivery).then(async () => {
+          if (retained && (await this.workflow.inspect(run.id))?.status === "running") {
+            await this.resume(run.id, { authorizeRetry: false });
+            await this.pendingRuns.get(run.id);
+          }
+        }).catch(() => {});
+        if (retained) sessionDeliveries.push(finished);
+      }
+      await Promise.all(sessionDeliveries);
+    }
+  }
+  private async recoverTaskSessionDelivery(attempt: Attempt, proof: ExitProof): Promise<Attempt | undefined> {
+    const run = this.ledger.run(attempt.runId);
+    const task = run.contract.tasks.find(candidate => candidate.id === attempt.taskId);
+    if (!task?.taskSession) return;
+    assert(run.taskWorkspaceId && this.ledger.latestTaskWorkspaceRun(run.taskWorkspaceId) === run.id &&
+      run.project.root === attempt.workspace && run.adapterHash === this.adapterHash &&
+      run.configHash === hash(canonical(this.config)), "task_session_recovery_binding_changed");
+    const device = { hostId, providerInstanceId: this.providerInstanceId, sourceId: this.sourceId };
+    const completion = this.ledger.getMeta(`task-session-completion:${attempt.id}`) as {
+      threadId: string; turnId: string; output: Record<string, unknown>; workspaceBytes: number;
+    } | null;
+    let recovered: { output: Record<string, unknown>; workspaceBytes: number } | undefined;
+    if (completion) {
+      const session = attempt.session;
+      assert(session?.provider === "codex" && session.threadId === completion.threadId && session.turnId === completion.turnId &&
+        session.hostId === device.hostId && session.sourceId === device.sourceId && session.providerInstanceId === device.providerInstanceId &&
+        Number.isSafeInteger(completion.workspaceBytes) && completion.workspaceBytes >= 0,
+      "task_session_recovery_identity_mismatch");
+      recovered = completion;
+    } else {
+      recovered = await recoverTaskSession(this.ledger, run, task, attempt, device, async threadId => {
+        const token = id().replaceAll("-", "");
+        const directory = path.join(this.receiptDirectory(attempt), "native-recovery", token);
+        const owned = await launchOwned({ ...await backendLaunch(this.config, directory),
+          cwd: this.config.stateRoot, directory, token, signal: this.reconciliationStop.signal });
+        try {
+          return await connectBackend(this.config, owned, directory, () => {}).read(threadId, null, 1);
+        } finally { await owned.stop(); }
+      });
+    }
+    if (!recovered) return;
+    await this.writeStructuredOutput(task, attempt.workspace!, recovered.output, recovered.workspaceBytes, true);
+    const access = await loadArtifactAccess(this.config);
+    return this.ledger.beginDelivery(attempt.id, proof, access?.config.deliveryTimeoutMs ?? 60_000);
   }
   receiptDirectory(attempt: Attempt): string {
     return path.join(this.config.stateRoot, "processes", attempt.id);
@@ -567,61 +624,102 @@ export class Host {
       );
       this.active.set(attempt.id, { controller, owned, rpc });
       const profile = this.config.profiles[task.profile]!;
-      const ephemeral = task.ephemeral === true || task.structuredOutput !== undefined;
+      const retained = task.sessionPersistence === "retained";
+      const ephemeral = task.ephemeral === true || task.structuredOutput !== undefined && !retained;
       const prompt = await readFile(task.promptFile, "utf8");
-      const archive = this.options.archiveEphemeralSessions && provider === "codex" && ephemeral
+      const archive = this.options.archiveEphemeralSessions && provider === "codex" && (ephemeral || retained)
         ? new SessionArchive(this.config.stateRoot, { attemptId: attempt.id, runId: run.id, taskId: task.id })
         : undefined;
+      const device = { hostId, providerInstanceId: this.providerInstanceId, sourceId: this.sourceId };
+      const taskSession = openTaskSession(this.ledger, run, task, attempt, device, workspaceBytes);
       const response = await rpc.execute({
         cwd: attempt.workspace,
-        profile: task.structuredOutput ? { ...profile, sandbox: "read-only", network: false } : profile,
+        profile: task.structuredOutput ? { ...profile,
+          sandbox: task.structuredOutput.workspaceWrites ? "workspace-write" : "read-only", network: false } : profile,
         prompt,
         signal: controller.signal,
         ...(!this.config.unboundedExecution && this.config.maxTurnMs !== undefined ? { maxMs: this.config.maxTurnMs } : {}),
         ...(ephemeral ? { ephemeral: true as const } : {}),
+        ...(retained ? { sessionPersistence: "retained" as const, ...(task.sessionTitle && { sessionTitle: task.sessionTitle }) } : {}),
+        ...(taskSession && { taskSession }),
+        ...(provider === "codex" && retained && taskSession?.threadId && { onWriterWait: (waiting: boolean) => {
+          const current = this.ledger.attempt(attempt.id);
+          if (waiting) {
+            assert(current.phase === "owned" && current.occupancy && !current.session && !current.cancel,
+              "task_session_dispatch_unproven");
+            current.waitingFor = "thread-writer";
+          } else {
+            if (!current.waitingFor) return;
+            delete current.waitingFor;
+          }
+          this.ledger.put(current);
+        } }),
         ...(archive ? { archive } : {}),
         ...(task.structuredOutput ? { outputSchema: task.structuredOutput.schema } : {}),
-        ...(!ephemeral && (this.peer.worker ? this.ledger.getMeta(`peer-grant:${attempt.operationId}`) : task.peers?.length))
+        ...(!ephemeral && !retained && (this.peer.worker ? this.ledger.getMeta(`peer-grant:${attempt.operationId}`) : task.peers?.length))
           ? { tools: peerTools, toolCall: (tool: string, input: unknown) => this.peer.call(attempt.id, tool, input) } : {},
         onThread: (threadId) => {
           const a = this.ledger.attempt(attempt.id);
           a.session = {
             provider,
-            hostId,
-            providerInstanceId: this.providerInstanceId,
-            sourceId: this.sourceId,
+            ...device,
             threadId,
             ...(ephemeral ? { ephemeral: true } : {}),
           };
-          this.ledger.put(a);
+          this.ledger.atomic(() => { taskSession?.bindThread(threadId); this.ledger.put(a); });
           context.emit({ kind: "session", attemptId: a.id, runId: run.id, session: a.session });
         },
         onTurn: (turnId) => {
           const a = this.ledger.attempt(attempt.id);
           assert(a.session, "native_thread_missing");
           a.session.turnId = turnId;
-          this.ledger.put(a);
+          this.ledger.atomic(() => { taskSession?.bindTurn(turnId); this.ledger.put(a); });
           context.emit({ kind: "session", attemptId: a.id, runId: run.id, session: a.session });
+        },
+        onVerifiedProfile: (evidence) => {
+          const current = this.ledger.attempt(attempt.id);
+          assert(current.session?.threadId === evidence.threadId && current.session.turnId === evidence.turnId,
+            "native_turn_profile_unconfirmed");
+          current.verifiedTurnProfile = evidence;
+          this.ledger.put(current);
+        },
+        onTokenUsage: (usage) => {
+          if (!controller.signal.aborted) {
+            if (taskSession) taskSession.usage(usage);
+            else this.ledger.recordTokenUsage(attempt.id, usage);
+          }
         },
       }).finally(() => { void archive?.finish(); });
       structuredOutput = response.structuredOutput;
+      if (taskSession && structuredOutput) {
+        const recorded = this.ledger.attempt(attempt.id).session;
+        assert(recorded?.threadId === response.threadId && recorded.turnId === response.turnId && !controller.signal.aborted,
+          "task_session_completion_unproven");
+        this.ledger.setMeta(`task-session-completion:${attempt.id}`, {
+          threadId: response.threadId, turnId: response.turnId, output: structuredOutput, workspaceBytes,
+        });
+      }
       }
       const proof = commandProof ?? await owned.stop();
       if (task.structuredOutput) {
-        const output = task.evidence.find(entry => entry.id === task.structuredOutput!.obligation);
-        assert(output && structuredOutput && !controller.signal.aborted, "structured_output_missing");
-        const bytes = Buffer.from(canonical(structuredOutput));
-        assert(bytes.length <= 256 * 1024 && (this.config.unboundedExecution || workspaceBytes + bytes.length <= task.demand.diskBytes),
-          "structured_output_size_limit");
-        const parent = await scopedPath(attempt.workspace, path.dirname(output.file));
-        const file = await open(path.join(parent, path.basename(output.file)), "wx");
-        try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+        assert(structuredOutput && !controller.signal.aborted, "structured_output_missing");
+        await this.writeStructuredOutput(task, attempt.workspace, structuredOutput, workspaceBytes);
       }
       attempt = this.ledger.beginDelivery(attempt.id, proof, access?.config.deliveryTimeoutMs ?? 60_000);
       if (access && lifecycle) { attempt.delivery!.deadline = lifecycle.retainLocalUntil(attempt.delivery!.deadline); this.ledger.put(attempt); }
       return await this.finishDelivery(attempt, controller.signal, value => context.emit(value));
     } catch (error) {
       let code = controller.signal.aborted ? controller.signal.reason instanceof SafeError ? controller.signal.reason.code : "cancelled" : safeCode(error);
+      if (owned && task.taskSession && !controller.signal.aborted &&
+          ["native_transport_closed", "native_transport_error", "native_request_timeout"].includes(code)) {
+        try {
+          const current = this.ledger.attempt(attempt.id);
+          const recovered = await this.recoverTaskSessionDelivery(current, await owned.stop());
+          if (recovered) return await this.finishDelivery(recovered, controller.signal, value => context.emit(value));
+        } catch (recoveryError) {
+          this.ledger.setMeta(`task-session-recovery-error:${attempt.id}`, { code: safeCode(recoveryError), at: Date.now() });
+        }
+      }
       try {
         assert(!this.ledger.readers().some(reader => reader.sourceAttemptId === attempt.id && reader.occupancy), "artifact_exit_uncertain");
         if (owned)
@@ -656,13 +754,30 @@ export class Host {
           ? "cancelled"
           : "failed";
       failed.result = { code, evidence: failed.result?.evidence ?? [],
-        ...(error instanceof NativeRpcError ? { nativeRpc: error.diagnostic } : {}) };
+        ...(error instanceof NativeRpcError || error instanceof TaskSessionWriterBusyError ? { nativeRpc: error.diagnostic } : {}) };
       failed.completedAt = Date.now();
       this.ledger.put(failed);
       throw new SafeError(code);
     } finally {
       this.active.delete(attempt.id);
       context.signal?.removeEventListener("abort", abort);
+    }
+  }
+  private async writeStructuredOutput(task: Task, workspace: string, result: Record<string, unknown>, workspaceBytes: number, recovery = false) {
+    const output = task.evidence.find(entry => entry.id === task.structuredOutput?.obligation);
+    assert(output, "structured_output_missing");
+    const bytes = Buffer.from(canonical(result));
+    assert(bytes.length <= 256 * 1024 && (this.config.unboundedExecution || workspaceBytes + bytes.length <= task.demand.diskBytes),
+      "structured_output_size_limit");
+    const parent = await scopedPath(workspace, path.dirname(output.file));
+    const destination = path.join(parent, path.basename(output.file));
+    try {
+      const file = await open(destination, "wx");
+      try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    } catch (error) {
+      if (!recovery || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      await assertArtifactPath(destination, "file");
+      assert((await readFile(destination)).equals(bytes), "structured_output_recovery_changed");
     }
   }
   private async finishDelivery(attempt: Attempt, signal: AbortSignal, emit: (value: JsonObject) => void = () => {}): Promise<{ attemptId: string; evidence: string[] }> {

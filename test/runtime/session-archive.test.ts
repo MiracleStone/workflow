@@ -13,7 +13,7 @@ import { SessionArchive } from "../../src/runtime/session-archive.js";
 const identity = { attemptId: "attempt-id", runId: "run-id", taskId: "stage" };
 const archiveDirectory = (root: string) => path.join(root, "session-archives", identity.attemptId);
 
-function execute(archive: SessionArchive | undefined, options: { ephemeral: boolean; interrupted?: boolean; flood?: boolean }) {
+function execute(archive: SessionArchive | undefined, options: { ephemeral: boolean; retained?: boolean; interrupted?: boolean; flood?: boolean }) {
   const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
   const rpc = new CodexRpc({ child, birth: Promise.resolve({}), stop: async () => ({}) } as unknown as OwnedProcess);
   child.stdin.on("data", bytes => {
@@ -59,6 +59,7 @@ function execute(archive: SessionArchive | undefined, options: { ephemeral: bool
     cwd: "F:/fixture", profile: { model: "test", effort: "low", sandbox: "read-only", network: false },
     prompt: "operator-command-secret", signal: new AbortController().signal, maxMs: 5000,
     ...(options.ephemeral ? { ephemeral: true } : {}),
+    ...(options.retained ? { sessionPersistence: "retained" } : {}),
     archive, onThread: () => {}, onTurn: () => {},
   });
 }
@@ -126,6 +127,12 @@ test("ephemeral execution succeeds when the archive is off or archive storage be
   assert.deepEqual(await execute(persistentArchive, { ephemeral: false }), { threadId: "thread", turnId: "turn" });
   await persistentArchive.finish();
   assert.equal(await readFile(path.join(archiveDirectory(persistent), "events.jsonl"), "utf8"), "");
+  const retained = path.join(root, "retained");
+  await mkdir(retained);
+  const retainedArchive = new SessionArchive(retained, identity);
+  assert.deepEqual(await execute(retainedArchive, { ephemeral: false, retained: true }), { threadId: "thread", turnId: "turn" });
+  await retainedArchive.finish();
+  assert.match(await readFile(path.join(archiveDirectory(retained), "events.jsonl"), "utf8"), /turn\/completed/);
 });
 
 test("archive-only pressure retains early bindings and keeps Codex completion independent", async () => {

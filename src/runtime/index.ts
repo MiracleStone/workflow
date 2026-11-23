@@ -7,3 +7,4 @@ export { runtimeHash, assertBackendRuntime } from './runtime.js';
 export { WorkflowRuntime, createWorkflowRuntime, type NodeSteerRequest } from './api.js';
 export * as pairing from './transport.js';
 export type { RuntimeHostOptions } from './host.js';
+export type { CodexTokenUsage, CodexTokenCounters } from './codex-token-usage.js';

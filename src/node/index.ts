@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+export type { CodexTokenUsage, CodexTokenCounters } from '../runtime/codex-token-usage';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 

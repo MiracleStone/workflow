@@ -7,6 +7,8 @@ import { peerInstructions } from "./backend-runner.js";
 
 export async function runPi(context: RunnerContext, options: RunnerExecute) {
   const config = context.config.backend; assert(config.provider === "pi", "backend_provider_invalid");
+  const effort = options.profile.effort;
+  assert(effort !== "ultra", "backend_reasoning_unsupported");
   const apiKey = process.env.AGENTS_TEAM_PI_API_KEY;
   assert(typeof apiKey === "string" && apiKey.trim().length > 0, "provider_authentication");
   const sdk = await import("@earendil-works/pi-coding-agent");
@@ -28,7 +30,7 @@ export async function runPi(context: RunnerContext, options: RunnerExecute) {
     parameters: tool.inputSchema as unknown as import("@earendil-works/pi-coding-agent").ToolDefinition["parameters"],
     async execute(_callId: string, args: unknown) { return { content: [{ type: "text" as const, text: JSON.stringify(await context.tool(tool.name, args)) }], details: {} }; } }));
   const { session } = await sdk.createAgentSession({ cwd: options.cwd, agentDir, modelRuntime: runtime, model,
-    thinkingLevel: options.profile.effort, settingsManager, resourceLoader: resources, sessionManager: manager, customTools });
+    thinkingLevel: effort, settingsManager, resourceLoader: resources, sessionManager: manager, customTools });
   let steps = 0, exceeded = false;
   const unsubscribe = session.subscribe(event => { if (event.type === "turn_end" && piStepLimit(++steps, config.maxSteps ?? 16, event.message)) { exceeded = true; void session.abort(); } });
   const file = manager.getSessionFile(); assert(file, "native_session_missing");

@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { CodexRpc, NativeRpcError, providerCode, quotaBlocked } from "../../src/runtime/codex.js";
+import { setImmediate as nextEventLoop } from "node:timers/promises";
+import { CodexRpc, NativeRpcError, TaskSessionWriterBusyError, providerCode, quotaBlocked } from "../../src/runtime/codex.js";
 import type { OwnedProcess } from "../../src/runtime/process.js";
 import { peerTools } from "../../src/runtime/peer.js";
 import { Ledger } from "../../src/runtime/ledger.js";
 import { fixture } from "./fixture.js";
-import { hash, safeCode } from "../../src/runtime/util.js";
+import { hash, SafeError, safeCode } from "../../src/runtime/util.js";
 test("structured provider errors affect quotas while arbitrary task words do not", () => {
   assert.equal(
     providerCode({ message: "rate limit authentication unauthorized 401" }),
@@ -172,6 +173,31 @@ test("RPC diagnostic categories and methods are allowlisted and invalid numeric 
   assert.equal(new NativeRpcError("initialize", { code: 1.5 }).diagnostic.rpcCode, undefined);
 });
 
+test("account lookup retries a workspace routing timeout once before creating a thread", async () => {
+  const timeout = { code: -32603, message: "workspace routing discovery timed out" };
+  for (const [first, second, expected] of [
+    [timeout, null, ["account/read", "account/read", "account/rateLimits/read"]],
+    [timeout, timeout, ["account/read", "account/read"]],
+    [{ ...timeout, message: "other internal failure" }, null, ["account/read"]],
+    [{ ...timeout, data: { codexErrorInfo: "unauthorized" } }, null, ["account/read"]],
+  ] as const) {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
+    const rpc = new CodexRpc({ child } as unknown as OwnedProcess);
+    const calls: string[] = [];
+    child.stdin.on("data", bytes => {
+      const frame = JSON.parse(bytes.toString());
+      calls.push(frame.method);
+      const error = calls.length === 1 ? first : calls.length === 2 ? second : null;
+      if (frame.method === "account/read") assert.deepEqual(frame.params, { refreshToken: false });
+      const result = frame.method === "account/read" ? { account: { type: "chatgpt" } } : { rateLimits: null };
+      child.stdout.write(JSON.stringify({ id: frame.id, ...(error ? { error } : { result }) }) + "\n");
+    });
+    if (expected.length === 3) assert.deepEqual(await rpc.account(), { authenticated: true, quota: "unknown" });
+    else await assert.rejects(rpc.account(), NativeRpcError);
+    assert.deepEqual(calls, expected);
+  }
+});
+
 test("structured turn output uses the latest terminal item from the exact completed turn", async () => {
   const schema = { type: "object", properties: { title: { type: "string" } }, required: ["title"], additionalProperties: false };
   const item = (text: string, phase?: string | null, threadId = "thread", turnId = "turn", method = "item/completed") => ({
@@ -179,11 +205,11 @@ test("structured turn output uses the latest terminal item from the exact comple
     params: { threadId, turnId, item: { type: "agentMessage", phase, text } },
   });
   const complete = (turnId: string) => ({ method: "turn/completed", params: { threadId: "thread", turn: { id: turnId, status: "completed" } } });
-  const run = async (beforeReply: unknown[], afterReply: unknown[] = [], outputSchema: typeof schema | null = schema, confirmEphemeral = true, explicitEphemeral = false) => {
+  const run = async (beforeReply: unknown[], afterReply: unknown[] = [], outputSchema: typeof schema | null = schema, confirmEphemeral = true, explicitEphemeral = false, retained = false) => {
     const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
     const owned = { child, birth: Promise.resolve({}), stop: async () => ({}) } as unknown as OwnedProcess;
     const rpc = new CodexRpc(owned);
-    let forwarded: unknown, ephemeralRequested: unknown, turnStarted = false;
+    let forwarded: unknown, ephemeralRequested: unknown, turnStarted = false, title: unknown;
     child.stdin.on("data", (bytes) => {
       const frame = JSON.parse(bytes.toString());
       const send = (...frames: unknown[]) => child.stdout.write(frames.map(entry => JSON.stringify(entry) + "\n").join(""));
@@ -193,8 +219,13 @@ test("structured turn output uses the latest terminal item from the exact comple
       if (frame.method === "account/rateLimits/read") reply({ rateLimits: null });
       if (frame.method === "thread/start") {
         ephemeralRequested = frame.params.ephemeral;
-        reply({ thread: { id: "thread", ...(outputSchema || explicitEphemeral ? { ephemeral: confirmEphemeral } : {}) },
+        reply({ thread: { id: "thread", ...(outputSchema || explicitEphemeral ? { ephemeral: retained ? false : confirmEphemeral } : {}) },
           model: "test", approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } });
+      }
+      if (frame.method === "thread/name/set") {
+        assert.equal(frame.params.threadId, "thread");
+        title = frame.params.name;
+        reply({});
       }
       if (frame.method === "turn/start") {
         turnStarted = true;
@@ -205,6 +236,7 @@ test("structured turn output uses the latest terminal item from the exact comple
     });
     const execution = rpc.execute({ cwd: "F:/fixture", profile: { model: "test", effort: "low", sandbox: "read-only", network: false },
       prompt: "fixture", signal: new AbortController().signal, maxMs: 5000, outputSchema: outputSchema ?? undefined,
+      ...(retained ? { sessionPersistence: "retained", sessionTitle: "Nomi · development" } : {}),
       ...(explicitEphemeral ? { ephemeral: true } : {}), onThread: () => {}, onTurn: () => {} });
     if (!confirmEphemeral) {
       await assert.rejects(execution, /ephemeral_session_unconfirmed/);
@@ -213,11 +245,14 @@ test("structured turn output uses the latest terminal item from the exact comple
       return;
     }
     const result = await execution;
-    assert.equal(ephemeralRequested, outputSchema !== null || explicitEphemeral);
+    assert.equal(ephemeralRequested, (outputSchema !== null || explicitEphemeral) && !retained);
+    assert.equal(title, retained ? "Nomi · development" : undefined);
     assert.deepEqual(forwarded, outputSchema ?? undefined);
     return result;
   };
   const identity = { threadId: "thread", turnId: "turn" };
+  assert.deepEqual(await run([], [item('{"title":"kept"}', "final_answer")], schema, true, false, true),
+    { ...identity, structuredOutput: { title: "kept" } });
   assert.deepEqual(await run([
     item('{"title":"early final"}', "final_answer"),
     item('{"title":"foreign turn"}', "final_answer", "thread", "foreign"),
@@ -239,6 +274,208 @@ test("structured turn output uses the latest terminal item from the exact comple
   for (const invalid of ["SECRET invalid JSON", "[]", "null", JSON.stringify({ title: "中".repeat(90_000) })]) {
     assert.deepEqual(await run([], [item('{"title":"previous"}', "final_answer"), item(invalid, "final_answer")]), identity);
   }
+});
+
+test("retained session waits only for the requested native writer to release", async () => {
+  const run = async (message: string, headStatus = "interrupted") => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
+    const owned = { child, birth: Promise.resolve({}), stop: async () => ({}) } as unknown as OwnedProcess;
+    const rpc = new CodexRpc(owned);
+    const requests: string[] = [];
+    let resumes = 0;
+    child.stdin.on("data", bytes => {
+      const frame = JSON.parse(bytes.toString());
+      const send = (entry: unknown) => child.stdout.write(JSON.stringify(entry) + "\n");
+      const reply = (result: unknown) => send({ id: frame.id, result });
+      requests.push(frame.method);
+      if (frame.method === "initialize") reply({ codexHome: "F:/fixture" });
+      if (frame.method === "account/read") reply({ account: { type: "chatgpt" } });
+      if (frame.method === "account/rateLimits/read") reply({ rateLimits: null });
+      if (frame.method === "thread/resume") {
+        assert.equal(frame.params.threadId, "thread");
+        assert.equal(frame.params.sandbox, "read-only");
+        if (++resumes === 1) send({ id: frame.id, error: { code: -32600, message } });
+        else reply({ thread: { id: "thread", ephemeral: false, status: { type: "idle" } }, cwd: "F:/fixture",
+          model: "test", approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } });
+      }
+      if (frame.method === "thread/turns/list") reply({ data: [{ id: "old-turn", status: headStatus }] });
+      if (frame.method === "turn/start") {
+        assert.equal(frame.params.threadId, "thread");
+        reply({ turn: { id: "next-turn" } });
+        send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "next-turn", status: "completed" } } });
+      }
+    });
+    const exact = "thread thread already has an active writer";
+    const execution = rpc.execute({ cwd: "F:/fixture", profile: { model: "test", effort: "low", sandbox: "read-only", network: false },
+      signal: new AbortController().signal, prompt: "fixture", sessionPersistence: "retained",
+      outputSchema: { type: "object", additionalProperties: false }, onThread: () => {}, onTurn: () => {},
+      taskSession: { threadId: "thread", lastTurnId: "old-turn", operationId: "stable", interruptedTurnRequired: true, beforeTurn: () => {} },
+    });
+    if (message !== exact) await assert.rejects(execution, NativeRpcError);
+    else if (headStatus !== "interrupted") await assert.rejects(execution, { code: "task_session_history_changed" });
+    else assert.deepEqual(await execution, { threadId: "thread", turnId: "next-turn" });
+    assert.equal(resumes, message === exact ? 2 : 1);
+    assert.equal(requests.filter(method => method === "turn/start").length, message === exact && headStatus === "interrupted" ? 1 : 0);
+    assert(!requests.includes("thread/start"));
+  };
+  await run("thread thread already has an active writer");
+  await run("thread thread already has an active writer", "completed");
+  await run("thread foreign already has an active writer");
+  await run("thread resume not allowed");
+});
+
+for (const [outcome, title] of [
+  ["resumed", "opt-in writer wait resumes the original retained session beyond the legacy retry limit"],
+  ["cancelled", "cancelling a writer wait ignores a late native resume"],
+  ["legacy", "bounded writer wait reports a typed error with the exact native diagnostic"],
+] as const) test(title, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
+  const owned = { child, birth: Promise.resolve({}), stop: async () => ({}) } as unknown as OwnedProcess;
+  const rpc = new CodexRpc(owned), signal = new AbortController();
+  const original = "original-thread", checkpoint = "old-turn";
+  const message = `thread ${original} already has an active writer`;
+  const requests: string[] = [], events: string[] = [];
+  let resumes = 0, lateResume: (() => void) | undefined;
+  child.stdin.on("data", bytes => {
+    const frame = JSON.parse(bytes.toString());
+    const send = (entry: unknown) => child.stdout.write(JSON.stringify(entry) + "\n");
+    const reply = (result: unknown) => send({ id: frame.id, result });
+    requests.push(frame.method);
+    if (frame.method === "initialize") reply({ codexHome: "F:/fixture" });
+    if (frame.method === "account/read") reply({ account: { type: "chatgpt" } });
+    if (frame.method === "account/rateLimits/read") reply({ rateLimits: null });
+    if (frame.method === "thread/resume") {
+      assert.equal(frame.params.threadId, original);
+      const acceptResume = () => reply({ thread: { id: original, ephemeral: false, status: { type: "idle" } }, cwd: "F:/fixture",
+        model: "test", approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } });
+      resumes++;
+      if (outcome === "cancelled" && resumes === 2) lateResume = acceptResume;
+      else if (outcome === "resumed" && resumes === 7) acceptResume();
+      else send({ id: frame.id, error: { code: -32600, message } });
+    }
+    if (frame.method === "thread/turns/list") {
+      events.push("history");
+      assert.equal(frame.params.threadId, original);
+      reply({ data: [{ id: checkpoint, status: "completed" }] });
+    }
+    if (frame.method === "turn/start") {
+      assert.equal(frame.params.threadId, original);
+      assert.equal(frame.params.clientUserMessageId, "stable-operation");
+      reply({ turn: { id: "new-turn" } });
+      send({ method: "turn/completed", params: { threadId: original, turn: { id: "new-turn", status: "completed" } } });
+    }
+  });
+  const execution = rpc.execute({ cwd: "F:/fixture", profile: { model: "test", effort: "low", sandbox: "read-only", network: false },
+    signal: signal.signal, prompt: "fixture", sessionPersistence: "retained", outputSchema: { type: "object", additionalProperties: false },
+    ...(outcome !== "legacy" && { onWriterWait: (waiting: boolean) => events.push(waiting ? "waiting" : "released") }),
+    onThread: id => events.push(id), onTurn: id => events.push(id),
+    taskSession: { threadId: original, lastTurnId: checkpoint, operationId: "stable-operation",
+      beforeTurn: () => events.push("dispatch"), replaceUnavailable: () => events.push("replacement") },
+  });
+  await nextEventLoop();
+  assert.equal(resumes, 1);
+  assert.deepEqual(events, outcome === "legacy" ? [] : ["waiting"]);
+  if (outcome === "cancelled") {
+    t.mock.timers.tick(250);
+    await nextEventLoop();
+    assert(lateResume);
+    const aborted = assert.rejects(execution, { code: "cancelled" });
+    signal.abort(new SafeError("cancelled"));
+    await aborted;
+    lateResume();
+    await nextEventLoop();
+    assert.deepEqual(events, ["waiting", "released"]);
+  } else {
+    const settled = outcome === "legacy" ? assert.rejects(execution, error => {
+      assert(error instanceof TaskSessionWriterBusyError);
+      assert.equal(safeCode(error), "task_session_writer_busy");
+      assert.deepEqual(error.diagnostic, { method: "thread/resume", rpcCode: -32600, providerCategory: "unclassified",
+        messageSha256: hash(message), messageBytes: Buffer.byteLength(message) });
+      return true;
+    }) : execution;
+    for (const delay of [250, 500, 1000, 2000, 4000]) {
+      t.mock.timers.tick(delay);
+      await nextEventLoop();
+    }
+    assert.equal(resumes, 6);
+    if (outcome === "resumed") {
+      assert.deepEqual(events, ["waiting"]);
+      t.mock.timers.tick(4000);
+      assert.deepEqual(await settled, { threadId: original, turnId: "new-turn" });
+      assert.deepEqual(events, ["waiting", "released", "history", original, "dispatch", "new-turn"]);
+    } else {
+      await settled;
+      assert.deepEqual(events, []);
+    }
+  }
+  assert(!requests.includes("thread/start"));
+  assert.equal(requests.filter(method => method === "turn/start").length, outcome === "resumed" ? 1 : 0);
+});
+
+test("retained reviewer handoff requires both completed checkpoints on the resumed thread", async () => {
+  const original = { id: "original-turn", status: "completed" };
+  const supplemental = { id: "supplemental-turn", status: "completed" };
+  const run = async (history: unknown[], error?: string, activeThreadId: string | null = "thread") => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
+    const owned = { child, birth: Promise.resolve({}), stop: async () => ({}) } as unknown as OwnedProcess;
+    const rpc = new CodexRpc(owned), requests: string[] = [];
+    const callbacks: string[] = [];
+    child.stdin.on("data", bytes => {
+      const frame = JSON.parse(bytes.toString());
+      const send = (entry: unknown) => child.stdout.write(JSON.stringify(entry) + "\n");
+      const reply = (result: unknown) => send({ id: frame.id, result });
+      requests.push(frame.method);
+      if (frame.method === "initialize") reply({ codexHome: "F:/fixture" });
+      if (frame.method === "account/read") reply({ account: { type: "chatgpt" } });
+      if (frame.method === "account/rateLimits/read") reply({ rateLimits: null });
+      if (frame.method === "thread/resume") {
+        assert.equal(frame.params.threadId, "thread");
+        if (error) send({ id: frame.id, error: { code: -32600, message: error } });
+        else reply({ thread: { id: "thread", ephemeral: false, status: { type: "idle" } }, cwd: "F:/fixture",
+          model: "test", approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } });
+      }
+      if (frame.method === "thread/turns/list") {
+        assert.deepEqual(frame.params, { threadId: "thread", cursor: null, limit: 2, sortDirection: "desc", itemsView: "summary" });
+        reply({ data: history });
+      }
+      if (frame.method === "turn/start") {
+        assert.equal(frame.params.threadId, "thread");
+        assert.equal(frame.params.clientUserMessageId, "formal-operation");
+        reply({ turn: { id: "formal-turn" } });
+        send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "formal-turn", status: "completed" } } });
+      }
+    });
+    const execution = rpc.execute({ cwd: "F:/fixture", profile: { model: "test", effort: "low", sandbox: "read-only", network: false },
+      signal: new AbortController().signal, prompt: "fixture", sessionPersistence: "retained",
+      outputSchema: { type: "object", additionalProperties: false }, onThread: id => callbacks.push(id), onTurn: id => callbacks.push(id),
+      taskSession: { threadId: activeThreadId ?? undefined, lastTurnId: original.id, handoffTurnId: supplemental.id,
+        operationId: "formal-operation", beforeTurn: () => callbacks.push("dispatch"), replaceUnavailable: () => callbacks.push("replace") },
+    });
+    return { execution, requests, callbacks };
+  };
+
+  const valid = await run([supplemental, original]);
+  assert.deepEqual(await valid.execution, { threadId: "thread", turnId: "formal-turn" });
+  assert.deepEqual(valid.callbacks, ["thread", "dispatch", "formal-turn"]);
+  assert.deepEqual(valid.requests.slice(-3), ["thread/resume", "thread/turns/list", "turn/start"]);
+
+  for (const history of [[supplemental], [original, supplemental], [{ ...supplemental, id: "other" }, original],
+    [supplemental, { ...original, id: "other" }], [{ ...supplemental, status: "failed" }, original],
+    [supplemental, { ...original, status: "interrupted" }]]) {
+    const rejected = await run(history);
+    await assert.rejects(rejected.execution, { code: "task_session_history_changed" });
+    assert.deepEqual(rejected.requests.slice(-2), ["thread/resume", "thread/turns/list"]);
+    assert.deepEqual(rejected.callbacks, []);
+  }
+  const unavailable = await run([], "no rollout found for thread id thread");
+  await assert.rejects(unavailable.execution, NativeRpcError);
+  assert.equal(unavailable.requests.at(-1), "thread/resume");
+  assert.deepEqual(unavailable.callbacks, []);
+  const noOwner = await run([], undefined, null);
+  await assert.rejects(noOwner.execution, { code: "task_session_history_changed" });
+  assert(!noOwner.requests.some(method => method.startsWith("thread/") || method.startsWith("turn/")));
+  assert.deepEqual(noOwner.callbacks, []);
 });
 
 test("dynamic peer tools require exact thread/turn identity and do not approve other interactions", async () => {

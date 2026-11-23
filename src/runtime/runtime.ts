@@ -1,4 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -12,12 +13,46 @@ import { loadPrivatePeerConfig } from "./private-peer.js";
 import { loadWorkspacePolicy } from "./workspace-policy.js";
 
 export function assertBackendRuntime(config: TeamConfig) {
-  if (config.backend && config.backend.provider !== "codex") return;
   assertCodexVersion(config);
+}
+
+export function parseCodexExecutableOverride(value: unknown, provider: NonNullable<TeamConfig["backend"]>["provider"] = "codex") {
+  if (value === undefined) return undefined;
+  assert(provider === "codex", "codex_executable_override_requires_codex");
+  assert(value !== null && typeof value === "object" && Object.keys(value).sort().join() === "path,sha256", "invalid_codex_executable_override");
+  const { path: executable, sha256 } = value as Record<string, unknown>;
+  assert(typeof executable === "string" && executable.length < 32768 && !executable.includes("\0") && path.isAbsolute(executable)
+    && (process.platform !== "win32" || /^[a-z]:[\\/][^:]*$/i.test(executable))
+    && typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256), "invalid_codex_executable_override");
+  return { path: path.resolve(executable), sha256 };
+}
+
+function checkedCodexExecutableOverride(config: TeamConfig) {
+  const pin = parseCodexExecutableOverride(config.codexExecutableOverride, config.backend?.provider);
+  if (!pin) return undefined;
+  assert(lstatSync(pin.path, { throwIfNoEntry: false })?.isFile(), "codex_executable_override_not_file");
+  const real = realpathSync.native(pin.path);
+  assert(real === pin.path || process.platform === "win32" && real.toLowerCase() === pin.path.toLowerCase(), "codex_executable_override_not_file");
+  return pin;
+}
+
+function checkCodexExecutableDigest(data: Buffer, pin: NonNullable<TeamConfig["codexExecutableOverride"]>): string {
+  const sha256 = hash(data);
+  assert(sha256 === pin.sha256, "codex_executable_override_sha256_mismatch");
+  return sha256;
+}
+
+export async function resolveCodexExecutable(config: TeamConfig): Promise<string> {
+  const pin = checkedCodexExecutableOverride(config);
+  if (!pin) return config.executable;
+  checkCodexExecutableDigest(await readFile(pin.path), pin);
+  return pin.path;
 }
 
 export async function backendExecutableHash(config: TeamConfig): Promise<string> {
   const backend = config.backend;
+  const pin = checkedCodexExecutableOverride(config);
+  if (pin) return checkCodexExecutableDigest(await readFile(pin.path), pin);
   if (!backend || backend.provider === "codex") return hash(await readFile(config.executable));
   if (backend.provider === "opencode") return hash(await readFile(backend.executable));
   if (backend.provider === "dsh") {
@@ -32,8 +67,10 @@ export async function backendExecutableHash(config: TeamConfig): Promise<string>
 }
 
 export function assertCodexVersion(config: TeamConfig) {
+  const pin = checkedCodexExecutableOverride(config);
   if (config.backend && config.backend.provider !== "codex") return;
-  const version = spawnSync(config.executable, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 16384 });
+  if (pin) checkCodexExecutableDigest(readFileSync(pin.path), pin);
+  const version = spawnSync(pin?.path ?? config.executable, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 16384 });
   assert(!version.error && version.status === 0 && parseTestedCodexVersion(version.stdout) !== undefined, "codex_version_unsupported");
 }
 

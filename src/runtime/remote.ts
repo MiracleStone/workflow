@@ -138,7 +138,7 @@ export class RemoteCoordinator {
     if (peer) {
       this.peerTimer = setInterval(() => {
         if (ledger.closed) { if (this.peerTimer) clearInterval(this.peerTimer); return; }
-        if (!this.closed && !this.peerPending && !peer.worker && ledger.getMeta("recovering") !== true && ledger.runs().some((run) => run.contract.tasks.some((task) => task.peers?.length))) {
+        if (!this.closed && !this.peerPending && !peer.worker && ledger.getMeta("recovering") !== true && ledger.hasPeerRuns()) {
           this.peerPending = this.pumpPeers().catch((error) => { if (!ledger.closed) ledger.setMeta("peer-routing-error", safeCode(error)); }).finally(() => { this.peerPending = undefined; });
         }
       }, 500);

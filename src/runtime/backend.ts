@@ -3,6 +3,7 @@ import type { TeamConfig } from "./contracts.js";
 import type { OwnedProcess } from "./process.js";
 import { CodexRpc } from "./codex.js";
 import { BackendRpc } from "./backend-rpc.js";
+import { resolveCodexExecutable } from "./runtime.js";
 import { canonical, hash, assert } from "./util.js";
 
 export type BackendProvider = "codex" | "pi" | "opencode" | "dsh" | "none";
@@ -31,7 +32,8 @@ export function backendIdentity(config: TeamConfig): { sourceId: string; provide
 export async function backendLaunch(config: TeamConfig, directory: string): Promise<{ executable: string; args: string[]; env: NodeJS.ProcessEnv }> {
   const provider = backendProvider(config);
   assert(provider !== "none", "backend_execution_disabled");
-  if (provider === "codex") return { executable: config.executable, args: [...config.executableArgs], env: { ...process.env, CODEX_HOME: config.codexHome } };
+  if (provider === "codex") return { executable: await resolveCodexExecutable(config), args: [...config.executableArgs], env: { ...process.env, CODEX_HOME: config.codexHome } };
+  assert(config.codexExecutableOverride === undefined, "codex_executable_override_requires_codex");
   const source = fileURLToPath(new URL("./backend-runner.js", import.meta.url));
   const development = import.meta.url.endsWith(".ts");
   return { executable: process.execPath, args: [...(development ? ["--import", "tsx"] : []), development ? source.replace(/\.js$/, ".ts") : source,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -20,7 +21,7 @@ writeFileSync(join(consumer, 'package.json'), JSON.stringify({ private: true, ty
 npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', tgz], consumer);
 const checks = `
 const assert = ASSERT;
-for (const entry of ['@nomi-ai/workflow', '@nomi-ai/workflow/live', '@nomi-ai/workflow/planning', '@nomi-ai/workflow/node']) {
+for (const entry of ['@happy-crafter/workflow', '@happy-crafter/workflow/live', '@happy-crafter/workflow/planning', '@happy-crafter/workflow/node']) {
   const api = LOAD;
   assert.ok(Object.keys(api).length > 0, entry);
 }
@@ -30,23 +31,24 @@ const result = await executeWorkflow({workflow:{id:'consumer',nodes:[{id:'greet'
 assert.equal(result.text, 'hello');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 `;
-writeFileSync(join(consumer, 'esm.mjs'), checks.replace('ASSERT', "(await import('node:assert/strict')).default").replace('LOAD;', 'await import(entry);').replace('LOAD_LIVE;', "await import('@nomi-ai/workflow/live');"));
-writeFileSync(join(consumer, 'commonjs.cjs'), checks.replace('ASSERT', "require('node:assert/strict')").replace('LOAD;', 'require(entry);').replace('LOAD_LIVE;', "require('@nomi-ai/workflow/live');"));
+writeFileSync(join(consumer, 'esm.mjs'), checks.replace('ASSERT', "(await import('node:assert/strict')).default").replace('LOAD;', 'await import(entry);').replace('LOAD_LIVE;', "await import('@happy-crafter/workflow/live');"));
+writeFileSync(join(consumer, 'commonjs.cjs'), checks.replace('ASSERT', "require('node:assert/strict')").replace('LOAD;', 'require(entry);').replace('LOAD_LIVE;', "require('@happy-crafter/workflow/live');"));
 for (const name of ['esm.mjs', 'commonjs.cjs']) execFileSync(process.execPath, [name], { cwd: consumer, stdio: 'inherit' });
-const typed = `import { compileWorkflowPlan, executeWorkflowPlan, WorkflowRegistry } from '@nomi-ai/workflow';
-import { executeWorkflow } from '@nomi-ai/workflow/live';
-import { planWorkflow } from '@nomi-ai/workflow/planning';
-import { FileWorkflowStore } from '@nomi-ai/workflow/node';
+const typed = `import { compileWorkflowPlan, executeWorkflowPlan, WorkflowRegistry } from '@happy-crafter/workflow';
+import { executeWorkflow } from '@happy-crafter/workflow/live';
+import { planWorkflow } from '@happy-crafter/workflow/planning';
+import { FileWorkflowStore } from '@happy-crafter/workflow/node';
 const registry = new WorkflowRegistry(new FileWorkflowStore('state'));
 void [compileWorkflowPlan, executeWorkflowPlan, registry, executeWorkflow, planWorkflow];
 `;
 for (const extension of ['mts', 'cts']) writeFileSync(join(consumer, `types.${extension}`), typed);
-execFileSync(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--ignoreConfig', '--strict', '--noEmit', '--skipLibCheck', '--target', 'ES2023', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'types.mts', 'types.cts'], { cwd: consumer, stdio: 'inherit' });
+const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc');
+execFileSync(process.execPath, [tsc, '--ignoreConfig', '--strict', '--noEmit', '--skipLibCheck', '--target', 'ES2023', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'types.mts', 'types.cts'], { cwd: consumer, stdio: 'inherit' });
 writeFileSync(join(consumer, 'recovery.mjs'), readFileSync(join(root, 'examples/resumable-job.mjs')));
 const first = execFileSync(process.execPath, ['recovery.mjs', 'state'], { cwd: consumer, encoding: 'utf8' });
 const second = execFileSync(process.execPath, ['recovery.mjs', 'state'], { cwd: consumer, encoding: 'utf8' });
 assert.equal(JSON.parse(first).capabilityCalls, 1);
 assert.equal(JSON.parse(second).capabilityCalls, 0);
-const metadata = JSON.parse(readFileSync(join(consumer, 'node_modules/@nomi-ai/workflow/package.json')));
+const metadata = JSON.parse(readFileSync(join(consumer, 'node_modules/@happy-crafter/workflow/package.json')));
 assert.deepEqual(Object.keys(metadata.dependencies), ['yaml']);
 console.log('Isolated packed consumer passed: ESM, CommonJS, NodeNext declarations and persistent recovery.');

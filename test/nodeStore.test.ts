@@ -12,11 +12,11 @@ import { contentHash } from '../src/values';
 
 function fixture(t: TestContext) {
   const temporaryRoot = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(temporaryRoot, 'nomi-workflow-store-'));
+  const root = fs.mkdtempSync(path.join(temporaryRoot, 'happycrafter-workflow-store-'));
   const store = new FileWorkflowStore(path.join(root, 'store'));
   t.after(() => {
     assert.equal(path.dirname(root), temporaryRoot);
-    assert.ok(path.basename(root).startsWith('nomi-workflow-store-'));
+    assert.ok(path.basename(root).startsWith('happycrafter-workflow-store-'));
     fs.rmSync(root, { recursive: true, force: true });
   });
   return { root, store };

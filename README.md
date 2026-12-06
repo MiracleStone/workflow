@@ -1,7 +1,7 @@
-# @nomi-ai/workflow
+# @happy-crafter/workflow
 
 Portable workflow definitions, DAG execution, agent planning and resumable runs.
-The library is independent of Nomi applications and idea pipeline. Applications
+The library is independent of Happy Crafter applications and idea pipeline. Applications
 register their own capabilities, model adapters, storage and execution policy.
 
 ## Install and build
@@ -9,7 +9,7 @@ register their own capabilities, model adapters, storage and execution policy.
 This library currently uses source-first distribution from the private
 [miracleStone/workflow repository](https://github.com/miracleStone/workflow).
 GitHub repository access is required to clone it or initialize its submodule.
-The npm package identity remains `@nomi-ai/workflow`.
+The npm package identity remains `@happy-crafter/workflow`.
 
 For source development in this independent repository:
 
@@ -21,7 +21,7 @@ npm run validate
 ```
 
 After a future registry publication, consumers will also be able to install it
-using `npm install @nomi-ai/workflow`. Registry installation is not the current
+using `npm install @happy-crafter/workflow`. Registry installation is not the current
 distribution method.
 
 Node.js 22 or later is recommended for development and the examples. The root
@@ -31,15 +31,15 @@ entry is platform neutral. Node filesystem storage is an explicit opt-in.
 
 | Import | Purpose |
 | --- | --- |
-| `@nomi-ai/workflow` | Definitions, registry, plan compilation and execution; existing live/planning exports remain available |
-| `@nomi-ai/workflow/live` | Live context DAG executor, loader and validation |
-| `@nomi-ai/workflow/planning` | Injected agent planning, compilation and candidate evaluation |
-| `@nomi-ai/workflow/node` | Local file persistence, run ownership and compare-and-swap |
+| `@happy-crafter/workflow` | Definitions, registry, plan compilation and execution; existing live/planning exports remain available |
+| `@happy-crafter/workflow/live` | Live context DAG executor, loader and validation |
+| `@happy-crafter/workflow/planning` | Injected agent planning, compilation and candidate evaluation |
+| `@happy-crafter/workflow/node` | Local file persistence, run ownership and compare-and-swap |
 
 All four entries support ESM, CommonJS and matching TypeScript declarations.
 
 ```js
-import { executeWorkflow } from '@nomi-ai/workflow/live';
+import { executeWorkflow } from '@happy-crafter/workflow/live';
 
 const result = await executeWorkflow({
   workflow: {
@@ -95,7 +95,7 @@ A consuming project's root can combine independent checkouts with npm workspaces
 ```json
 {
   "private": true,
-  "workspaces": ["vendor/nomi-ai/workflow", "packages/*"]
+  "workspaces": ["vendor/happy-crafter/workflow", "packages/*"]
 }
 ```
 
@@ -104,9 +104,9 @@ project root, configure the workspaces and dependency above, then generate the
 consumer lockfile and build:
 
 ```sh
-git submodule add https://github.com/miracleStone/workflow.git vendor/nomi-ai/workflow
+git submodule add https://github.com/miracleStone/workflow.git vendor/happy-crafter/workflow
 npm install
-npm run build --workspace=@nomi-ai/workflow
+npm run build --workspace=@happy-crafter/workflow
 ```
 
 For an existing consumer checkout, initialize the pinned submodule and install
@@ -115,10 +115,10 @@ using its committed lockfile:
 ```sh
 git submodule update --init --recursive
 npm ci
-npm run build --workspace=@nomi-ai/workflow
+npm run build --workspace=@happy-crafter/workflow
 ```
 
-Consuming packages declare `"@nomi-ai/workflow": "^0.1.0"` and import by package
+Consuming packages declare `"@happy-crafter/workflow": "^0.1.0"` and import by package
 name. The checkout version must satisfy that range. Commit the submodule pointer
 and consumer lockfile to reproduce the dependency. No relative imports into this
 repository are required. Local source changes require rebuilding `dist`.

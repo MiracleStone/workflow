@@ -44,7 +44,7 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 export interface NodeEmitter<TEvent> {
-  /** Emit a domain-level event (e.g. Nomi's GenerationEvent) for the UI. */
+  /** Emit a domain-level event (e.g. Happy Crafter's GenerationEvent) for the UI. */
   emit(event: TEvent): void;
 }
 

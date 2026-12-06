@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { WorkflowRegistry, compileWorkflowPlan, executeWorkflowPlan } from '@nomi-ai/workflow';
-import { FileWorkflowStore } from '@nomi-ai/workflow/node';
+import { WorkflowRegistry, compileWorkflowPlan, executeWorkflowPlan } from '@happy-crafter/workflow';
+import { FileWorkflowStore } from '@happy-crafter/workflow/node';
 
 const store = new FileWorkflowStore(resolve(process.argv[2] ?? '.cache/recovery'));
 const registry = new WorkflowRegistry(store);

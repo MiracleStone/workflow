@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { stringify } from 'yaml';
-import { WorkflowRegistry, planWorkflow, executeWorkflowPlan } from '@nomi-ai/workflow';
-import { FileWorkflowStore } from '@nomi-ai/workflow/node';
+import { WorkflowRegistry, planWorkflow, executeWorkflowPlan } from '@happy-crafter/workflow';
+import { FileWorkflowStore } from '@happy-crafter/workflow/node';
 
 // A deterministic planner keeps this example runnable without model credentials.
 // Real callers inject their model/agent adapter into the same plan() contract.

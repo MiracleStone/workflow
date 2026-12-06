@@ -1,4 +1,4 @@
-import { executeWorkflow } from '@nomi-ai/workflow';
+import { executeWorkflow } from '@happy-crafter/workflow';
 
 const result = await executeWorkflow({
   workflow: {
